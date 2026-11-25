@@ -23,8 +23,8 @@ type Env = {
   OIDC_JWKS_URL?: string;
   PROXY_MODELS: string;
   PROXY_MAX_TOKENS: string;
-  // The Slack user id whose Claude plan can run fixes. Empty turns that off.
-  SUBSCRIPTION_OWNER?: string;
+  // Comma-separated Slack ids of the leads who've connected a Claude plan. Empty turns that off.
+  PLAN_OWNERS?: string;
 };
 
 function deps(env: Env, ctx: ExecutionContext): Deps {
@@ -48,7 +48,11 @@ function deps(env: Env, ctx: ExecutionContext): Deps {
       workflow: "ticket.yml",
       jwksUrl: env.OIDC_JWKS_URL,
     },
-    owner: env.SUBSCRIPTION_OWNER || null,
+    planOwners: (env.PLAN_OWNERS ?? "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter((x) => /^U[A-Z0-9]{8,12}$/.test(x)),
+    planDocs: `https://github.com/${env.BOT_REPO}/blob/main/docs/setup.md#12-optional-fixes-on-a-leads-claude-plan`,
     proxy: { models: env.PROXY_MODELS.split(","), maxTokens: Number(env.PROXY_MAX_TOKENS) },
     defer: (p) =>
       ctx.waitUntil(

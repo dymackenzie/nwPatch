@@ -110,7 +110,8 @@ export interface Store {
     kind: "fix" | "followup",
     runId: string,
     since: string,
-  ): Promise<boolean>;
+  ): Promise<string | null>;
+  setPlanOwner(ticket: string, owner: string): Promise<void>;
 }
 
 const now = () => new Date().toISOString();
@@ -479,14 +480,22 @@ export class D1Store implements Store {
       .run();
   }
 
-  // One press, one run: the newest unused press is spent by the first run that claims it.
+  // One press, one run: the newest unused press is spent by the first run that claims it, and
+  // the run learns who pressed (whose plan it is), never anyone else.
   async claimPress(ticket: string, kind: "fix" | "followup", runId: string, since: string) {
     const r = await this.db
       .prepare(
-        "update presses set used_run = ? where id = (select id from presses where ticket = ? and kind = ? and used_run is null and at > ? order by at desc limit 1)",
+        "update presses set used_run = ? where id = (select id from presses where ticket = ? and kind = ? and used_run is null and at > ? order by at desc limit 1) returning user",
       )
       .bind(runId, ticket, kind, since)
+      .first<{ user: string }>();
+    return r?.user ?? null;
+  }
+
+  async setPlanOwner(ticket: string, owner: string) {
+    await this.db
+      .prepare("update tickets set plan_owner = ?, updated_at = ? where id = ?")
+      .bind(owner, now(), ticket)
       .run();
-    return r.meta.changes > 0;
   }
 }
