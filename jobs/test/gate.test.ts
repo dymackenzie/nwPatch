@@ -264,11 +264,11 @@ describe("job plumbing", () => {
       state: "routed" as const,
     };
     expect(JSON.stringify(ticketBlocks(t, [], null))).not.toContain("fix_subscription");
-    const withPlan = JSON.stringify(ticketBlocks(t, [], null, "Mack"));
+    const withPlan = JSON.stringify(ticketBlocks(t, [], null, true));
     expect(withPlan).toContain("fix_subscription");
-    expect(withPlan).toContain("Fix with Mack's plan");
+    expect(withPlan).toContain("Fix with my Claude plan");
     expect(
-      JSON.stringify(ticketBlocks({ ...t, state: "pr_open" as const }, [], null, "Mack")),
+      JSON.stringify(ticketBlocks({ ...t, state: "pr_open" as const }, [], null, true)),
     ).not.toContain("fix_subscription");
   });
 

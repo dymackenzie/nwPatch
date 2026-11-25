@@ -313,7 +313,7 @@ describe("prepare on the owner's plan", () => {
   it("goes ahead with a press, past an API budget that's used up", async () => {
     process.env.GITHUB_RUN_ID = "556";
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
-    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => new Response(null, { status: 204 }));
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
     on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 99, per_day_usd: 40 }));
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
     on("GET", /\/api\/messages\//, () => ({
@@ -331,8 +331,18 @@ describe("prepare on the owner's plan", () => {
     on("POST", /conversations\.replies/, () => ({ ok: true, messages: [] }));
     on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1])));
     on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
-    expect(await prepare("abc123", undefined, "subscription")).not.toBeNull();
+    const r = await prepare("abc123", undefined, "subscription");
+    // The plan is the presser's, as the Worker reported it.
+    expect(r?.plan_owner).toBe("U0OWNER002");
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({ state: "running" });
+  });
+
+  it("refuses an owner id that isn't a plain Slack user id", async () => {
+    process.env.GITHUB_RUN_ID = "557";
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002-evil" }));
+    expect(await prepare("abc123", undefined, "subscription")).toBeNull();
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
   });
 });
 

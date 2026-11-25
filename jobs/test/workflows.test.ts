@@ -11,7 +11,8 @@ const DIR = join(import.meta.dirname, "../../.github/workflows");
 // its environment, where the agent runs as a user without sudo.
 const PLAN_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN";
 const PLAN_JOB = "fix-subscription";
-const PLAN_ENV = "claude-subscription";
+// The environment comes only from prepare's verified output: the presser, as the Worker confirmed.
+const PLAN_ENV = ["claude-plan-", "$", "{{ needs.prepare.outputs.plan_owner }}"].join("");
 const allowedIn = (job: string, def: Record<string, unknown>) =>
   job === PLAN_JOB && def.environment === PLAN_ENV ? [PLAN_TOKEN] : [];
 
@@ -79,7 +80,24 @@ describe("workflow secrets", () => {
     expect(holders).toEqual([`ticket.yml:${PLAN_JOB}:${PLAN_ENV}`]);
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     expect(untrustedJobsWithSecrets(ticket).untrusted).toEqual(["fix", PLAN_JOB]);
+    // One run at a time per person's plan.
     expect(ticket.jobs[PLAN_JOB]?.concurrency).toMatchObject({ group: PLAN_ENV });
+    // Nothing a caller controls (the dispatch payload, inputs) reaches the environment or the group.
+    const plan = JSON.stringify([
+      ticket.jobs[PLAN_JOB]?.environment,
+      ticket.jobs[PLAN_JOB]?.concurrency,
+      ticket.jobs[PLAN_JOB]?.if,
+    ]);
+    expect(plan).not.toMatch(/client_payload|inputs\./);
+    const fromPayload = structuredClone(ticket);
+    (fromPayload.jobs[PLAN_JOB] as Record<string, unknown>).environment = [
+      "claude-plan-",
+      "$",
+      "{{ github.event.client_payload.owner }}",
+    ].join("");
+    expect(untrustedJobsWithSecrets(fromPayload).bad).toEqual([
+      { job: PLAN_JOB, secrets: [PLAN_TOKEN] },
+    ]);
     // Without the environment, or in the API job, the same token counts as a leak.
     const noEnv = structuredClone(ticket);
     delete (noEnv.jobs[PLAN_JOB] as Record<string, unknown>).environment;
