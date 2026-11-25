@@ -2,12 +2,13 @@
   "name": "@nwplus/hotfix-targets",
   "version": "0.0.0",
   "private": true,
-  "description": "The targets registry: one YAML file per repo, the schema that validates them, and a loader.",
+  "description": "The targets registry (one YAML file per repo, its schema and loader), plus the few types and helpers the Worker and jobs share.",
   "type": "module",
   "exports": {
     ".": "./src/schema.ts",
     "./helpers": "./src/helpers.ts",
-    "./load": "./src/load.ts"
+    "./load": "./src/load.ts",
+    "./shared": "./src/shared.ts"
   },
   "scripts": {
     "json": "node src/to-json.ts",

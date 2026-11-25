@@ -5,7 +5,7 @@ The registry of repos the bot works on. One YAML file per repo (`*.yaml` in this
 - `src/schema.ts`: the zod schema and `parseTargets` (also checks ids and channels are unique).
 - `src/helpers.ts`: phase and routing helpers (`baseBranch`, `siteUrl`, `targetForChannel`, `isLead`). Type-only imports, so the Worker can use it without bundling zod.
 - `src/load.ts`: reads and validates every YAML file here (Node only).
-- `src/to-json.ts`: writes `worker/src/targets.gen.json`, which the Worker bundles since it can't read files at runtime.
+- `src/to-json.ts`: writes `worker/gen/targets.gen.json`, which the Worker bundles since it can't read files at runtime.
 
 Run alone: `pnpm --filter @nwplus/hotfix-targets test` validates the shipped files. `pnpm --filter @nwplus/hotfix-targets json` regenerates the Worker's copy.
 

@@ -3,6 +3,7 @@ name: nwHacks 2027
 repo: nwplus/external-templates
 runner: actions-public
 branches: { staging: nwhacks2027_dev, prod: nwhacks2027_main }
+pr_gate: none             # none: the bot pushes hotfix/* and a lead opens the PR. environment: after docs/target-repo-changes.md lands
 phase: prelaunch          # prelaunch: PRs into staging. live: PRs into prod, then a sync PR prod -> staging. frozen: the season is over; reply that the site is archived, no jobs
 slack: { channels: [CHANNEL_ID_TBD], leads: [SLACK_IDS_TBD] }   # QA threads are registered at runtime (Track QA thread shortcut). leads can claim, close and "Fix it anyway"; include the directors, who also make calls in QA threads
 budgets: { per_job_usd: 3, per_day_usd: 40 }
@@ -20,7 +21,7 @@ areas:
     risk: auto            # auto: job starts on its own. ask: waits for a member's "Fix it". never: reply and tag the owner, no job
     kinds: [site-bug, design, content, opinion]
     urls: { staging: https://dev-nwplus-nwhacks2027.web.app, prod: https://nwhacks.io }
-    preview: firebase-pr-comment
+    preview: { adapter: firebase-pr-comment, site: dev-nwplus-root }
     deployed_screenshots: preview-and-live   # never | live-check-only | preview-and-live. Both Firebase projects are on Blaze. Repro still starts from local builds.
     verify: screenshots
     deploy_workflow: firebase_deploy.yaml
@@ -39,4 +40,5 @@ areas:
       frame_pack:              # 1x PNGs of the file's FINAL FOR DEV page, kept in one pinned thread
         slack_thread: SLACK_TS_TBD
         labels: {}             # overrides only; the bot labels each file itself (desktop-page, phone-page, or a state such as navbar-hover-desktop)
+        uploaders: []          # Slack ids of designers who may add frames to the pack
       figma: { file: FIGMA_FILE_KEY_TBD, page: FINAL_FOR_DEV_NODE_ID_TBD, token_expires: TBD }   # with FIGMA_TOKEN set, the bot keeps the frame pack itself
