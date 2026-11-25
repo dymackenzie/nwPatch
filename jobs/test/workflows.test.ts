@@ -5,10 +5,15 @@ import { parse } from "yaml";
 
 const DIR = join(import.meta.dirname, "../../.github/workflows");
 
-// A job that runs the agent or the target's code may reference these secrets and no others.
-// Empty on purpose: every secret a job references is loaded into its runner when the job starts,
-// and a step with sudo can read it from memory, whichever step it was meant for.
-const ALLOWED: string[] = [];
+// A job that runs the agent or the target's code may reference no secrets: every secret a job
+// references is loaded into its runner when the job starts, and a step with sudo can read it
+// from memory. The one exception is the owner's plan token, in the subscription job only, from
+// its environment, where the agent runs as a user without sudo.
+const PLAN_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN";
+const PLAN_JOB = "fix-subscription";
+const PLAN_ENV = "claude-subscription";
+const allowedIn = (job: string, def: Record<string, unknown>) =>
+  job === PLAN_JOB && def.environment === PLAN_ENV ? [PLAN_TOKEN] : [];
 
 // The agent step, the gate (it runs the target's lint and tests), or Claude Code itself.
 const RUNS_UNTRUSTED = [
@@ -36,7 +41,7 @@ function untrustedJobsWithSecrets(wf: Workflow) {
     untrusted.push(name);
     // Workflow-level env reaches every job, so it counts here too.
     const found = [secretsIn(job), secretsIn(wf.env)];
-    const names = found.flatMap((f) => f.names).filter((n) => !ALLOWED.includes(n));
+    const names = found.flatMap((f) => f.names).filter((n) => !allowedIn(name, job).includes(n));
     if (names.length || found.some((f) => f.wholesale))
       bad.push({ job: name, secrets: names.length ? names : ["(all secrets)"] });
   }
@@ -63,6 +68,32 @@ describe("workflow secrets", () => {
     expect(
       all.flatMap((x) => x.bad.map((b) => `${x.file}:${b.job} uses ${b.secrets.join(", ")}`)),
     ).toEqual([]);
+  });
+
+  it("keeps the plan token in the subscription job, through its environment, and nowhere else", () => {
+    const holders = workflows.flatMap(({ file, wf }) =>
+      Object.entries(wf.jobs)
+        .filter(([, job]) => secretsIn(job).names.includes(PLAN_TOKEN))
+        .map(([name, job]) => `${file}:${name}:${String(job.environment)}`),
+    );
+    expect(holders).toEqual([`ticket.yml:${PLAN_JOB}:${PLAN_ENV}`]);
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    expect(untrustedJobsWithSecrets(ticket).untrusted).toEqual(["fix", PLAN_JOB]);
+    expect(ticket.jobs[PLAN_JOB]?.concurrency).toMatchObject({ group: PLAN_ENV });
+    // Without the environment, or in the API job, the same token counts as a leak.
+    const noEnv = structuredClone(ticket);
+    delete (noEnv.jobs[PLAN_JOB] as Record<string, unknown>).environment;
+    expect(untrustedJobsWithSecrets(noEnv).bad).toEqual([{ job: PLAN_JOB, secrets: [PLAN_TOKEN] }]);
+    const inFix = structuredClone(ticket);
+    (inFix.jobs.fix as Record<string, unknown>).env = { T: expr(`secrets.${PLAN_TOKEN}`) };
+    expect(untrustedJobsWithSecrets(inFix).bad).toEqual([{ job: "fix", secrets: [PLAN_TOKEN] }]);
+    const another = structuredClone(ticket);
+    (another.jobs[PLAN_JOB] as Record<string, unknown>).env = {
+      S: expr("secrets.SLACK_BOT_TOKEN"),
+    };
+    expect(untrustedJobsWithSecrets(another).bad).toEqual([
+      { job: PLAN_JOB, secrets: ["SLACK_BOT_TOKEN"] },
+    ]);
   });
 
   it("catches a secret slipped into the fix job, its env, or the workflow's env", () => {

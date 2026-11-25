@@ -292,6 +292,50 @@ describe("prepare", () => {
   });
 });
 
+describe("prepare on the owner's plan", () => {
+  afterEach(() => {
+    delete process.env.GITHUB_RUN_ID;
+  });
+
+  it("refuses without an unused press, and never asks for a ticket that isn't a plan ticket", async () => {
+    process.env.GITHUB_RUN_ID = "555";
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "api" }));
+    expect(await prepare("abc123", undefined, "subscription")).toBeNull();
+    expect(sent("POST", /claim-press/)).toEqual([]);
+    routes = [];
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({}), 409);
+    expect(await prepare("abc123", undefined, "subscription")).toBeNull();
+    expect(sent("POST", /claim-press/).at(-1)?.body).toEqual({ run_id: "555", kind: "fix" });
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
+  });
+
+  it("goes ahead with a press, past an API budget that's used up", async () => {
+    process.env.GITHUB_RUN_ID = "556";
+    on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => new Response(null, { status: 204 }));
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 99, per_day_usd: 40 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
+    on("GET", /\/api\/messages\//, () => ({
+      channel: "C0QA",
+      ts: "100.000",
+      thread_ts: null,
+      user: "U1",
+      target: "nwhacks-2027",
+      ticket: null,
+    }));
+    on("POST", /conversations\.history/, () => ({
+      ok: true,
+      messages: [{ ts: "100.000", text: "t" }],
+    }));
+    on("POST", /conversations\.replies/, () => ({ ok: true, messages: [] }));
+    on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1])));
+    on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
+    expect(await prepare("abc123", undefined, "subscription")).not.toBeNull();
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({ state: "running" });
+  });
+});
+
 describe("publish", () => {
   function checkout() {
     const d = mkdtempSync(join(tmpdir(), "publish-"));

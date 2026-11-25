@@ -7,7 +7,7 @@ import { agentEnv } from "../src/agent.ts";
 import { shotPairs } from "../src/fix.ts";
 import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
 import { prBody, prText, prTitle } from "../src/publish.ts";
-import { imageRefs, startState } from "../src/report.ts";
+import { imageRefs, startState, ticketBlocks } from "../src/report.ts";
 
 const area = {
   paths: ["src/**", "public/**"],
@@ -197,6 +197,23 @@ describe("job plumbing", () => {
     });
   });
 
+  it("runs on the owner's plan with their token straight to Anthropic, and never leaks it into API mode", () => {
+    const base = {
+      PATH: "/bin",
+      ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
+      ANTHROPIC_API_KEY: "sk-ant-real",
+      CLAUDE_CODE_OAUTH_TOKEN: "oauth-dummy",
+    };
+    const plan = agentEnv({ ...base, HOTFIX_AUTH: "subscription" }, "g".repeat(48));
+    expect(plan.CLAUDE_CODE_OAUTH_TOKEN).toBe("oauth-dummy");
+    expect(plan.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
+    expect(plan.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(plan.ANTHROPIC_BASE_URL).toBeUndefined();
+    const api = agentEnv(base, "g".repeat(48));
+    expect(api.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(api.ANTHROPIC_API_KEY).toBe("g".repeat(48));
+  });
+
   it("writes PR titles and bodies without names, links, mentions or the GIF", () => {
     expect(prTitle("faq, hero", "On phones the FAQ title is cut off; also the subline")).toBe(
       "fix(faq): on phones the FAQ title is cut off",
@@ -234,6 +251,25 @@ describe("job plumbing", () => {
       { name: "a.png", url: "https://files.slack.com/a.png" },
       { name: "rec.mov (still)", url: "https://files.slack.com/rec-thumb.png" },
     ]);
+  });
+
+  it("adds the plan button only when an owner is set", () => {
+    const t = {
+      id: "abc123",
+      kind: "site-bug",
+      section: "faq",
+      device: "phone",
+      viewport: "393x852",
+      summary: "x",
+      state: "routed" as const,
+    };
+    expect(JSON.stringify(ticketBlocks(t, [], null))).not.toContain("fix_subscription");
+    const withPlan = JSON.stringify(ticketBlocks(t, [], null, "Mack"));
+    expect(withPlan).toContain("fix_subscription");
+    expect(withPlan).toContain("Fix with Mack's plan");
+    expect(
+      JSON.stringify(ticketBlocks({ ...t, state: "pr_open" as const }, [], null, "Mack")),
+    ).not.toContain("fix_subscription");
   });
 
   it("pairs before and after shots with the report's size first", () => {
