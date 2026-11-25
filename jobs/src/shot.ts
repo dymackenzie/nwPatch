@@ -56,6 +56,9 @@ export type ShotOptions = {
 };
 
 // Report words to a DOM node: #id first, then data or aria names, then nav/header for the navbar.
+// Sections come from the model by way of triage; only plain ids get anywhere near a selector.
+export const SECTION_ID = /^[a-z0-9-]{1,40}$/;
+
 export const SECTION_SELECTORS = (s: string) => [
   `#${s}`,
   `[data-section="${s}"]`,
@@ -66,7 +69,8 @@ export const SECTION_SELECTORS = (s: string) => [
 
 async function open(o: ShotOptions): Promise<{ browser: Browser; page: Page }> {
   const engine = o.browser === "webkit" ? webkit : chromium;
-  const browser = await engine.launch();
+  // The page is untrusted (a PR preview runs agent-written code), so Chromium keeps its sandbox.
+  const browser = await engine.launch(o.browser === "webkit" ? {} : { chromiumSandbox: true });
   // iPhone reports get WebKit with the iPhone profile (touch, DPR, UA) at the report's size.
   const phone = o.browser === "webkit" && o.viewport.width < 600 ? devices["iPhone 15"] : undefined;
   const context = await browser.newContext({
@@ -82,6 +86,7 @@ async function open(o: ShotOptions): Promise<{ browser: Browser; page: Page }> {
 }
 
 async function find(page: Page, section: string) {
+  if (!SECTION_ID.test(section)) throw new Error("section must be a plain id");
   for (const sel of SECTION_SELECTORS(section)) {
     const loc = page.locator(sel).first();
     if ((await loc.count()) && (await loc.isVisible().catch(() => false))) return loc;
