@@ -77,6 +77,7 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          SUBSCRIPTION_OWNER: ${{ vars.SUBSCRIPTION_OWNER }}
         run: node jobs/src/report.ts "$REPORT"
 
   # A designer posted a frame on a design call: check the report against it. No agent, no target code.
@@ -125,9 +126,12 @@ jobs:
       ref: ${{ steps.prepare.outputs.ref }}
       base: ${{ steps.prepare.outputs.base }}
       build_env: ${{ steps.prepare.outputs.build_env }}
+      auth: ${{ steps.prepare.outputs.auth }}
     env:
       TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
       FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
+      # Only the Worker's owner-press handler sends this, and prepare checks the press anyway.
+      HOTFIX_AUTH: ${{ github.event.client_payload.auth }}
     steps:
       - name: Check the ids
         run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] && [[ -z "$FOLLOWUP_TS" || "$FOLLOWUP_TS" =~ ^[0-9]+\.[0-9]+$ ]]'
@@ -144,6 +148,7 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          SUBSCRIPTION_OWNER: ${{ vars.SUBSCRIPTION_OWNER }}
         run: node jobs/src/fix.ts prepare "$TICKET_ID" $FOLLOWUP_TS
 
   # The agent's VM. It runs the agent and the target's build, and any step with sudo can read
@@ -152,7 +157,7 @@ jobs:
   # Worker's metered proxy), the screenshot upload and the hand-off to publish all go through it.
   fix:
     needs: prepare
-    if: needs.prepare.outputs.go == 'true'
+    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth != 'subscription'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -202,10 +207,87 @@ jobs:
         if: always()
         run: node jobs/src/fix.ts send "$REPORT"
 
+  # A run on the plan owner's Claude plan, started only by their own button press (prepare checked
+  # the press). The token is this job's one secret, from an environment limited to main. Claude
+  # Code and the target's build run as a separate user with no sudo, so they can't read it from
+  # the runner's memory, and that user's traffic is limited to the target file's allowlist.
+  fix-subscription:
+    needs: prepare
+    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth == 'subscription'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: claude-subscription
+    # The owner's own plan limits, so one at a time.
+    concurrency:
+      group: claude-subscription
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
+      AGENT_USER: hotfix-agent
+      PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
+      - name: Tools the agent user can reach
+        run: |
+          sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "pnpm@11.28.11" > /dev/null
+          chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
+      - name: Grant and inputs
+        run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT"
+      - name: Check out the target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.prepare.outputs.repo }}
+          ref: ${{ needs.prepare.outputs.ref }}
+          path: target
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Fetch the base for the diff
+        env:
+          BASE: ${{ needs.prepare.outputs.base }}
+        run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+      - name: The agent user and its egress allowlist
+        run: |
+          node jobs/src/egress.ts "$REPORT" > "$RUNNER_TEMP/egress-hosts"
+          scripts/agent-sandbox.sh "$AGENT_USER" "$RUNNER_TEMP/egress-hosts"
+          sudo mkdir -p /tmp/hotfix-agent-tmp
+          sudo chown -R "$AGENT_USER" target "$REPORT" /tmp/hotfix-agent-tmp
+      - name: Agent, as the agent user
+        env:
+          HOTFIX_AUTH: subscription
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          HOTFIX_BUILD_ENV: ${{ vars[needs.prepare.outputs.build_env] }}
+          RUNNER_TEMP: /tmp/hotfix-agent-tmp
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,RUNNER_TEMP,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,HOTFIX_BUILD_ENV,CLAUDE_CODE_OAUTH_TOKEN \
+            node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
+      # The gate runs the target's lint and tests, and git on a tree the agent wrote, so it runs as that user too.
+      - name: Gate, as the agent user
+        env:
+          RUNNER_TEMP: /tmp/hotfix-agent-tmp
+        run: |
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,RUNNER_TEMP,PLAYWRIGHT_BROWSERS_PATH \
+            node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: Screenshots and the result, through the Worker
+        if: always()
+        run: node jobs/src/fix.ts send "$REPORT"
+
   # A fresh VM: reads the result from the Worker, applies the patch, gates it again and pushes.
   # It never runs the patched code.
   publish:
-    needs: [prepare, fix]
+    needs: [prepare, fix, fix-subscription]
     if: always() && needs.prepare.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -256,7 +338,7 @@ jobs:
   # Anything above that crashed: mark the ticket failed so the Worker posts a Retry button.
   # Holds only the API secret and runs no code from the jobs that failed.
   failed:
-    needs: [prepare, fix, publish]
+    needs: [prepare, fix, fix-subscription, publish]
     if: failure() && (github.event.client_payload.ticket_id || inputs.ticket_id)
     runs-on: ubuntu-latest
     timeout-minutes: 5
