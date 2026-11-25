@@ -1,56 +1,155 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
 import { shotPairs } from "../src/fix.ts";
-import { changesSince, gate } from "../src/gate.ts";
-import { plain, prBody, prTitle } from "../src/publish.ts";
+import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
+import { prBody, prText, prTitle } from "../src/publish.ts";
 import { imageRefs, startState } from "../src/report.ts";
 
-const area = { paths: ["src/**", "public/**"], max_diff: { files: 3, lines: 20 } };
+const area = {
+  paths: ["src/**", "public/**"],
+  max_diff: { files: 3, lines: 20 },
+  binary_paths: [],
+  binary_max_kb: 200,
+};
+const change = (over: Partial<Change>): Change => ({
+  path: "src/a.tsx",
+  status: "M",
+  oldMode: "100644",
+  newMode: "100644",
+  added: 1,
+  deleted: 0,
+  binary: false,
+  size: 10,
+  sha256: null,
+  ...over,
+});
+
+// A throwaway repo with one commit on main.
+function repo() {
+  const dir = mkdtempSync(join(tmpdir(), "gate-"));
+  const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8" });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "t");
+  git("config", "user.email", "t@t");
+  mkdirSync(join(dir, "src"));
+  mkdirSync(join(dir, "public"));
+  writeFileSync(join(dir, "src/a.ts"), "one\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  return {
+    dir,
+    git,
+    check: () => gate(inspect(dir, "main").changes, area, { patch: inspect(dir, "main").patch }),
+  };
+}
 
 describe("gate", () => {
-  it("passes a small change inside the area", () => {
-    expect(gate([{ path: "src/a.tsx", added: 2, deleted: 1 }], area)).toMatchObject({
+  it("passes a small change inside the area and fails empty, outside or oversized ones", () => {
+    expect(gate([change({ added: 2, deleted: 1 })], area)).toMatchObject({
       ok: true,
       files: 1,
       lines: 3,
     });
-  });
-
-  it("fails empty, out-of-area and oversized changes", () => {
     expect(gate([], area).reasons).toEqual(["the agent changed nothing"]);
-    expect(gate([{ path: "package.json", added: 1, deleted: 0 }], area).reasons[0]).toContain(
-      "outside",
-    );
-    expect(gate([{ path: ".github/workflows/x.yml", added: 1, deleted: 0 }], area).ok).toBe(false);
-    const many = ["a", "b", "c", "d"].map((p) => ({ path: `src/${p}.ts`, added: 1, deleted: 0 }));
+    expect(gate([change({ path: "package.json" })], area).reasons[0]).toContain("outside");
+    const many = ["a", "b", "c", "d"].map((p) => change({ path: `src/${p}.ts` }));
     expect(gate(many, area).reasons).toEqual(["4 files changed, the limit is 3"]);
-    expect(gate([{ path: "src/a.ts", added: 15, deleted: 6 }], area).reasons).toEqual([
+    expect(gate([change({ added: 15, deleted: 6 })], area).reasons).toEqual([
       "21 lines changed, the limit is 20",
     ]);
   });
 
-  it("counts untracked and binary files from a real repo", () => {
-    const dir = mkdtempSync(join(tmpdir(), "gate-"));
-    const git = (...a: string[]) => execFileSync("git", a, { cwd: dir });
-    git("init", "-q");
-    mkdirSync(join(dir, "src"));
-    writeFileSync(join(dir, "src/a.ts"), "one\n");
-    git("add", ".");
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base");
-    writeFileSync(join(dir, "src/a.ts"), "two\n");
-    writeFileSync(join(dir, "src/new.ts"), "x\ny\n");
-    writeFileSync(join(dir, "public.png"), Buffer.from([0, 1, 2, 0]));
-    const changes = changesSince(dir, "HEAD");
-    expect(changes.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
-      { path: "public.png", added: 0, deleted: 0 },
-      { path: "src/a.ts", added: 1, deleted: 1 },
-      { path: "src/new.ts", added: 2, deleted: 0 },
+  it("refuses a symlink, even under public/", () => {
+    const r = repo();
+    symlinkSync("../../../../etc/passwd", join(r.dir, "public/leak.txt"));
+    expect(r.check().reasons).toContain("public/leak.txt is a symlink");
+  });
+
+  it("refuses a gitlink (a nested repo)", () => {
+    const r = repo();
+    const inner = join(r.dir, "src/sub");
+    mkdirSync(inner);
+    execFileSync("git", ["init", "-q"], { cwd: inner });
+    writeFileSync(join(inner, "x"), "x");
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "add", "."], { cwd: inner });
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"], {
+      cwd: inner,
+    });
+    expect(r.check().reasons).toContain("src/sub is a submodule");
+  });
+
+  it("refuses chmod +x and executable new files", () => {
+    const r = repo();
+    chmodSync(join(r.dir, "src/a.ts"), 0o755);
+    writeFileSync(join(r.dir, "src/run.sh"), "echo hi\n", { mode: 0o755 });
+    const reasons = r.check().reasons;
+    expect(reasons).toContain("src/a.ts changes file mode");
+    expect(reasons).toContain("src/run.sh changes file mode");
+  });
+
+  it("refuses binaries outside binary_paths, and over the size cap inside them", () => {
+    const r = repo();
+    writeFileSync(join(r.dir, "public/blob.png"), Buffer.from([0, 1, 2, 0, 255]));
+    expect(r.check().reasons).toContain("public/blob.png is a binary file");
+    const allowed = { ...area, binary_paths: ["public/**"], binary_max_kb: 1 };
+    writeFileSync(join(r.dir, "public/big.png"), Buffer.alloc(4096, 0));
+    const { changes } = inspect(r.dir, "main");
+    expect(gate(changes, allowed).reasons).toEqual(["public/big.png is over 1 KB"]);
+  });
+
+  it("refuses dot paths, whatever the globs say", () => {
+    const r = repo();
+    mkdirSync(join(r.dir, "src/.cache"));
+    writeFileSync(join(r.dir, "src/.cache/x.ts"), "x\n");
+    writeFileSync(join(r.dir, "public/.htaccess"), "x\n");
+    const reasons = r.check().reasons;
+    expect(reasons).toContain("src/.cache/x.ts is a dot path");
+    expect(reasons).toContain("public/.htaccess is a dot path");
+  });
+
+  it("refuses long added lines and big patches", () => {
+    const r = repo();
+    writeFileSync(join(r.dir, "src/a.ts"), `${"x".repeat(501)}\n`);
+    expect(r.check().reasons).toContain("an added line is over 500 characters");
+    expect(gate([change({})], area, { patch: "x".repeat(70 * 1024) }).reasons).toContain(
+      "the patch is over 64 KB",
+    );
+  });
+
+  it("refuses a file that copies one of the ticket's images", () => {
+    const r = repo();
+    const shot = Buffer.from([137, 80, 78, 71, 0, 9, 9, 9]);
+    writeFileSync(join(r.dir, "public/shot.png"), shot);
+    const { changes } = inspect(r.dir, "main");
+    const allowed = { ...area, binary_paths: ["public/**"] };
+    expect(gate(changes, allowed, { forbidden: new Set([fileSha256(shot)]) }).reasons).toEqual([
+      "public/shot.png copies one of the ticket's screenshots or frames",
     ]);
-    expect(gate(changes, area).reasons).toEqual(["public.png is outside src/**, public/**"]);
+  });
+
+  it("diffs a follow-up against where the branch left the base, after the base moves on", () => {
+    const r = repo();
+    r.git("checkout", "-qb", "hotfix/x");
+    writeFileSync(join(r.dir, "src/a.ts"), "two\n");
+    r.git("commit", "-qam", "fix");
+    r.git("checkout", "-q", "main");
+    writeFileSync(join(r.dir, "src/b.ts"), "new on main\n");
+    r.git("add", ".");
+    r.git("commit", "-qm", "main moved");
+    r.git("checkout", "-q", "hotfix/x");
+    writeFileSync(join(r.dir, "src/a.ts"), "three\n");
+    const { changes } = inspect(r.dir, mergeBase(r.dir, "main"));
+    expect(changes.map((c) => c.path)).toEqual(["src/a.ts"]);
+    // Against the base's tip, main's new file would show up as a deletion.
+    expect(
+      inspect(r.dir, "main")
+        .changes.map((c) => c.path)
+        .sort(),
+    ).toEqual(["src/a.ts", "src/b.ts"]);
   });
 });
 
@@ -66,7 +165,7 @@ describe("job plumbing", () => {
     expect(startState("needs_info", a, s).state).toBe("needs_info");
   });
 
-  it("gives the agent public build config and nothing secret", () => {
+  it("gives the agent the area's build env and nothing secret", () => {
     const base = {
       PATH: "/bin",
       HOME: "/home/x",
@@ -75,61 +174,66 @@ describe("job plumbing", () => {
       GH_TOKEN: "g",
       FIGMA_TOKEN: "f",
       ANTHROPIC_API_KEY: "sk-ant-real",
-      FIREBASE_DEV_WEB_CONFIG: 'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"\nOTHER=1',
+      SITE_ENV:
+        'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"\nPATH=/evil\nANTHROPIC_BASE_URL=https://evil.test',
     };
-    expect(agentEnv(base, "")).toEqual({
+    expect(agentEnv(base, "", "SITE_ENV")).toEqual({
       PATH: "/bin",
       HOME: "/home/x",
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
       NEXT_TELEMETRY_DISABLED: "1",
       NEXT_PUBLIC_FIREBASE_PROJECT_ID: "demo",
     });
-    // In Actions: the Worker proxy and the ticket's grant, never a real key.
+    // In Actions the value arrives as HOTFIX_BUILD_ENV, and the agent talks to the Worker with its grant.
     const ci = agentEnv(
-      { ...base, ANTHROPIC_BASE_URL: "https://bot.test/anthropic" },
+      { PATH: "/bin", HOTFIX_BUILD_ENV: "A=1", ANTHROPIC_BASE_URL: "https://bot.test/anthropic" },
       "g".repeat(48),
+      "SITE_ENV",
     );
-    expect(ci.ANTHROPIC_API_KEY).toBe("g".repeat(48));
-    expect(ci.ANTHROPIC_BASE_URL).toBe("https://bot.test/anthropic");
+    expect(ci).toMatchObject({
+      A: "1",
+      ANTHROPIC_API_KEY: "g".repeat(48),
+      ANTHROPIC_BASE_URL: "https://bot.test/anthropic",
+    });
   });
 
-  it("writes PR titles and bodies without names, links or the GIF", () => {
+  it("writes PR titles and bodies without names, links, mentions or the GIF", () => {
     expect(prTitle("faq, hero", "On phones the FAQ title is cut off; also the subline")).toBe(
       "fix(faq): on phones the FAQ title is cut off",
     );
+    expect(prTitle("faq", "see https://evil.test @octocat")).not.toMatch(/evil|@o/);
     const template =
       "<!--- Add a GIF that describes how you feel about this PR (or just a cool one) -->\n![](https://media.giphy.com/media/x/giphy.gif)\n\n## Description\n<!--- Describe your changes! -->\n\n## Other considerations\n<!--- Workarounds -->\n";
     const body = prBody(
       template,
-      "Centred the FAQ title.",
+      "Centred it. $& and $1 stay as typed. www.evil.test //evil.test ``` @here — done",
       { id: "k3f9qz" },
       { files: 1, lines: 2 },
     );
-    expect(body).not.toMatch(/giphy|GIF/);
-    expect(body).toContain(
-      "## Description\n<!--- Describe your changes! -->\nCentred the FAQ title.",
-    );
+    expect(body).not.toMatch(/giphy|GIF|evil|—/);
+    expect(body).toContain("$& and $1 stay as typed");
+    expect(body).toContain("```text\nCentred it.");
+    expect(body.match(/```/g)).toHaveLength(2);
     expect(body).toContain("ticket `k3f9qz`");
-    expect(body).not.toContain("slack.com");
+    expect(body).toContain("Lint and tests ran in the bot's sandbox; see this PR's CI.");
   });
 
-  it("points a ticket (or the ticket it duplicates) at its Slack screenshots, not recording stills", () => {
+  it("strips links and mentions from the agent's text for GitHub", () => {
+    expect(prText("see https://evil.test, www.x.test and //y.test, ping @octocat")).toBe(
+      "see (link removed) (link removed) and (link removed) ping @​octocat",
+    );
+  });
+
+  it("points a ticket at its Slack screenshots, recording stills included", () => {
     const files = [
       { name: "no.pdf" },
       { path: "/r/0.png", url: "https://files.slack.com/a.png", name: "a.png" },
-      { path: "/r/1-still-1.png", name: "rec.mov (still)", url: "https://files.slack.com/rec.mov" },
-      { path: "/r/2.png", url: "https://files.slack.com/b.png", name: "b.png" },
+      { path: "/r/1.png", name: "rec.mov (still)", url: "https://files.slack.com/rec-thumb.png" },
     ];
-    expect(imageRefs({ files }, [0, 1, 2, 9])).toEqual([
+    expect(imageRefs({ files }, [0, 1, 9])).toEqual([
       { name: "a.png", url: "https://files.slack.com/a.png" },
-      { name: "b.png", url: "https://files.slack.com/b.png" },
+      { name: "rec.mov (still)", url: "https://files.slack.com/rec-thumb.png" },
     ]);
-  });
-
-  it("strips pings and links from the agent's text", () => {
-    expect(plain("<!channel> fixed it, see https://evil.test/x and ping @here or @octocat")).toBe(
-      " fixed it, see (link removed) and ping here or @\u200boctocat",
-    );
   });
 
   it("pairs before and after shots with the report's size first", () => {
