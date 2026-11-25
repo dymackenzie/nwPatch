@@ -1,4 +1,6 @@
-import { OPEN_STATES, type State } from "./tickets.ts";
+import { OPEN_STATES, type Ticket } from "@nwplus/hotfix-targets/shared";
+
+export type { Ticket };
 
 export type Message = {
   id: string;
@@ -10,54 +12,23 @@ export type Message = {
   files: string;
   target: string;
   source: "qa_thread" | "channel" | "shortcut";
+  ticket: string | null;
   triaged_at: string | null;
+  dispatched_at: string | null;
   created_at: string;
-};
-
-export type Ticket = {
-  id: string;
-  message_id: string;
-  target: string;
-  area: string | null;
-  kind: string;
-  state: State;
-  section: string | null;
-  device: string | null;
-  browser: string | null;
-  viewport: string | null;
-  summary: string;
-  item: string;
-  duplicate_of: string | null;
-  needs_art: number;
-  force: number;
-  channel: string | null;
-  thread_ts: string | null;
-  post_ts: string | null;
-  claimed_by: string | null;
-  branch: string | null;
-  pr_number: number | null;
-  pr_url: string | null;
-  pr_opened_at: string | null;
-  preview_url: string | null;
-  preview_warned: number;
-  cost_usd: number;
-  error: string | null;
-  digested_at: string | null;
-  also: string;
-  inputs: string | null;
-  run_id: string | null;
-  created_at: string;
-  updated_at: string;
 };
 
 export type Grant = {
   hash: string;
   ticket: string;
   run_id: string;
+  run_attempt: string;
   expires: number;
   cap: number;
   spent: number;
   uploads_left: number;
+  revoked: number;
+  inflight: number;
 };
 
 export type QaThread = { channel: string; ts: string; target: string; registered_by: string };
@@ -88,52 +59,62 @@ export const TICKET_FIELDS = [
   "error",
   "digested_at",
   "also",
+  "dispatched_at",
 ] as const satisfies (keyof Ticket)[];
 
 export type TicketPatch = Partial<Pick<Ticket, (typeof TICKET_FIELDS)[number]>>;
 export type NewTicket = Pick<Ticket, "message_id" | "target" | "kind" | "state" | "summary"> &
-  TicketPatch;
+  TicketPatch & { ticket_key?: string | null };
 
-export type TicketQuery = {
-  target?: string;
-  open?: boolean;
-  undigested?: boolean;
-  message_id?: string;
-};
+export type TicketQuery = { target?: string; open?: boolean; message_id?: string };
+export type NewMessage = Omit<Message, "triaged_at" | "dispatched_at" | "created_at">;
 
 // The one storage seam: D1 now, Postgres later when this moves onto the platform box.
 export interface Store {
-  insertMessage(m: Omit<Message, "triaged_at" | "created_at">): Promise<boolean>;
+  insertMessage(m: NewMessage): Promise<boolean>;
   getMessage(id: string): Promise<Message | null>;
   markTriaged(id: string): Promise<void>;
+  markDispatched(id: string): Promise<void>;
+  undispatched(olderThan: string, newerThan: string): Promise<Message[]>;
   addQaThread(t: QaThread): Promise<void>;
   getQaThread(channel: string, ts: string): Promise<QaThread | null>;
-  createTicket(t: NewTicket): Promise<Ticket>;
+  createTicket(t: NewTicket): Promise<{ ticket: Ticket; created: boolean }>;
   getTicket(id: string): Promise<Ticket | null>;
   updateTicket(id: string, patch: TicketPatch): Promise<Ticket | null>;
   listTickets(q: TicketQuery): Promise<Ticket[]>;
   ticketsInThread(channel: string, threadTs: string): Promise<Ticket[]>;
   ticketsForItem(channel: string, ts: string): Promise<Ticket[]>;
   ticketByPr(target: string, pr: number): Promise<Ticket | null>;
+  ticketByBranch(target: string, branch: string): Promise<Ticket | null>;
+  staleRunning(before: string): Promise<Ticket[]>;
   addCost(id: string, target: string, usd: number): Promise<void>;
   spentToday(target: string): Promise<number>;
   getSetting(key: string): Promise<string | null>;
   setSetting(key: string, value: string): Promise<void>;
+  deleteSetting(key: string): Promise<void>;
+  lease(key: string, until: number, now: number): Promise<boolean>;
   setInputs(ticket: string, inputs: string): Promise<void>;
+  putResult(ticket: string, body: string): Promise<void>;
+  getResult(ticket: string): Promise<string | null>;
   bindRun(runId: string, ticket: string): Promise<boolean>;
-  createGrant(g: Grant): Promise<void>;
+  liveGrants(ticket: string, now: number): Promise<number>;
+  createGrant(g: Grant): Promise<boolean>;
   getGrant(hash: string): Promise<Grant | null>;
-  spendGrant(hash: string, usd: number): Promise<void>;
+  reserve(hash: string, usd: number): Promise<boolean>;
+  settle(hash: string, reserved: number, actual: number): Promise<void>;
   useUpload(hash: string): Promise<boolean>;
 }
 
 const now = () => new Date().toISOString();
-export const today = () => now().slice(0, 10);
+const today = () => now().slice(0, 10);
 
 function newId() {
   const bytes = crypto.getRandomValues(new Uint8Array(6));
   return Array.from(bytes, (b) => "abcdefghjkmnpqrstuvwxyz23456789"[b % 31]).join("");
 }
+
+const pickFields = (patch: TicketPatch) =>
+  Object.keys(patch).filter((k) => (TICKET_FIELDS as readonly string[]).includes(k));
 
 export class D1Store implements Store {
   private db: D1Database;
@@ -142,12 +123,24 @@ export class D1Store implements Store {
     this.db = db;
   }
 
-  async insertMessage(m: Omit<Message, "triaged_at" | "created_at">) {
+  async insertMessage(m: NewMessage) {
     const r = await this.db
       .prepare(
-        "insert or ignore into messages (id, channel, ts, thread_ts, user, text, files, target, source, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "insert or ignore into messages (id, channel, ts, thread_ts, user, text, files, target, source, ticket, created_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .bind(m.id, m.channel, m.ts, m.thread_ts, m.user, m.text, m.files, m.target, m.source, now())
+      .bind(
+        m.id,
+        m.channel,
+        m.ts,
+        m.thread_ts,
+        m.user,
+        m.text,
+        m.files,
+        m.target,
+        m.source,
+        m.ticket,
+        now(),
+      )
       .run();
     return r.meta.changes > 0;
   }
@@ -158,6 +151,24 @@ export class D1Store implements Store {
 
   async markTriaged(id: string) {
     await this.db.prepare("update messages set triaged_at = ? where id = ?").bind(now(), id).run();
+  }
+
+  async markDispatched(id: string) {
+    await this.db
+      .prepare("update messages set dispatched_at = ? where id = ?")
+      .bind(now(), id)
+      .run();
+  }
+
+  async undispatched(olderThan: string, newerThan: string) {
+    return (
+      await this.db
+        .prepare(
+          "select * from messages where dispatched_at is null and created_at < ? and created_at > ? limit 50",
+        )
+        .bind(olderThan, newerThan)
+        .all<Message>()
+    ).results;
   }
 
   async addQaThread(t: QaThread) {
@@ -176,31 +187,62 @@ export class D1Store implements Store {
       .first<QaThread>();
   }
 
+  // Columns come from TICKET_FIELDS, never from the caller's keys. A repeated key returns the first.
   async createTicket(t: NewTicket) {
-    const row = { ...t, id: newId(), created_at: now(), updated_at: now() };
+    const fields = pickFields(t);
+    const row: Record<string, unknown> = Object.fromEntries(
+      fields.map((k) => [k, t[k as keyof TicketPatch]]),
+    );
+    Object.assign(row, {
+      id: newId(),
+      ticket_key: t.ticket_key ?? null,
+      message_id: t.message_id,
+      target: t.target,
+      kind: t.kind,
+      state: t.state,
+      summary: t.summary,
+      created_at: now(),
+      updated_at: now(),
+    });
     const cols = Object.keys(row);
-    await this.db
+    const r = await this.db
       .prepare(
-        `insert into tickets (${cols.join(", ")}) values (${cols.map(() => "?").join(", ")})`,
+        `insert or ignore into tickets (${cols.join(", ")}) values (${cols.map(() => "?").join(", ")})`,
       )
-      .bind(...Object.values(row))
+      .bind(...Object.values(row).map((v) => v ?? null))
       .run();
-    return (await this.getTicket(row.id)) as Ticket;
+    if (r.meta.changes > 0)
+      return { ticket: (await this.getTicket(row.id as string)) as Ticket, created: true };
+    const existing = await this.db
+      .prepare("select * from tickets where ticket_key = ?")
+      .bind(t.ticket_key ?? null)
+      .first<Ticket>();
+    return { ticket: existing as Ticket, created: false };
   }
 
   getTicket(id: string) {
     return this.db.prepare("select * from tickets where id = ?").bind(id).first<Ticket>();
   }
 
+  // Leaving running revokes the ticket's grants; entering it starts the job clock; queued means not dispatched yet.
   async updateTicket(id: string, patch: TicketPatch) {
-    const cols = Object.keys(patch).filter((k) => (TICKET_FIELDS as readonly string[]).includes(k));
+    const cols = pickFields(patch);
     if (cols.length) {
-      const sets = [...cols.map((c) => `${c} = ?`), "updated_at = ?"].join(", ");
-      const values = cols.map((c) => patch[c as keyof TicketPatch] ?? null);
-      await this.db
-        .prepare(`update tickets set ${sets} where id = ?`)
-        .bind(...values, now(), id)
-        .run();
+      const sets = [...cols.map((c) => `${c} = ?`), "updated_at = ?"];
+      const values: unknown[] = [...cols.map((c) => patch[c as keyof TicketPatch] ?? null), now()];
+      if (patch.state === "running") {
+        sets.push("running_at = ?");
+        values.push(now());
+      }
+      if (patch.state === "queued" && !cols.includes("dispatched_at"))
+        sets.push("dispatched_at = null");
+      const stmts = [
+        this.db.prepare(`update tickets set ${sets.join(", ")} where id = ?`).bind(...values, id),
+      ];
+      if (patch.state && patch.state !== "running") {
+        stmts.push(this.db.prepare("update grants set revoked = 1 where ticket = ?").bind(id));
+      }
+      await this.db.batch(stmts);
     }
     return this.getTicket(id);
   }
@@ -217,7 +259,6 @@ export class D1Store implements Store {
       args.push(q.message_id);
     }
     if (q.open) where.push(`state in (${OPEN_STATES.map((s) => `'${s}'`).join(", ")})`);
-    if (q.undigested) where.push("digested_at is null");
     const sql = `select * from tickets ${where.length ? `where ${where.join(" and ")}` : ""} order by created_at limit 500`;
     return (
       await this.db
@@ -250,6 +291,22 @@ export class D1Store implements Store {
       .prepare("select * from tickets where target = ? and pr_number = ?")
       .bind(target, pr)
       .first<Ticket>();
+  }
+
+  ticketByBranch(target: string, branch: string) {
+    return this.db
+      .prepare("select * from tickets where target = ? and branch = ?")
+      .bind(target, branch)
+      .first<Ticket>();
+  }
+
+  async staleRunning(before: string) {
+    return (
+      await this.db
+        .prepare("select * from tickets where state = 'running' and running_at < ?")
+        .bind(before)
+        .all<Ticket>()
+    ).results;
   }
 
   async addCost(id: string, target: string, usd: number) {
@@ -288,15 +345,47 @@ export class D1Store implements Store {
       .run();
   }
 
+  async deleteSetting(key: string) {
+    await this.db.prepare("delete from settings where key = ?").bind(key).run();
+  }
+
+  // Taken if free or expired, in one statement, so two callers can't both win.
+  async lease(key: string, until: number, at: number) {
+    const r = await this.db
+      .prepare(
+        "insert into settings (key, value) values (?, ?) on conflict (key) do update set value = excluded.value where cast(settings.value as integer) < ?",
+      )
+      .bind(key, String(until), at)
+      .run();
+    return r.meta.changes > 0;
+  }
+
   // A new prepare clears the old run's claim, so a Retry's run can take the ticket.
   async setInputs(ticket: string, inputs: string) {
+    await this.db.batch([
+      this.db
+        .prepare("update tickets set inputs = ?, run_id = null, updated_at = ? where id = ?")
+        .bind(inputs, now(), ticket),
+      this.db.prepare("delete from results where ticket = ?").bind(ticket),
+    ]);
+  }
+
+  async putResult(ticket: string, body: string) {
     await this.db
-      .prepare("update tickets set inputs = ?, run_id = null, updated_at = ? where id = ?")
-      .bind(inputs, now(), ticket)
+      .prepare("insert or replace into results (ticket, body) values (?, ?)")
+      .bind(ticket, body)
       .run();
   }
 
-  // First claim wins: a run gets one ticket and a ticket one run (re-run attempts keep both).
+  async getResult(ticket: string) {
+    const r = await this.db
+      .prepare("select body from results where ticket = ?")
+      .bind(ticket)
+      .first<{ body: string }>();
+    return r?.body ?? null;
+  }
+
+  // First claim wins: a run gets one ticket and a ticket one run.
   async bindRun(runId: string, ticket: string) {
     await this.db
       .prepare("insert or ignore into runs (run_id, ticket) values (?, ?)")
@@ -314,30 +403,53 @@ export class D1Store implements Store {
     return r.meta.changes > 0;
   }
 
+  async liveGrants(ticket: string, at: number) {
+    const r = await this.db
+      .prepare("select count(*) as n from grants where ticket = ? and revoked = 0 and expires > ?")
+      .bind(ticket, at)
+      .first<{ n: number }>();
+    return r?.n ?? 0;
+  }
+
+  // The unique (run_id, run_attempt) index makes a second grant for the same attempt fail here.
   async createGrant(g: Grant) {
-    await this.db
+    const r = await this.db
       .prepare(
-        "insert into grants (hash, ticket, run_id, expires, cap, spent, uploads_left) values (?, ?, ?, ?, ?, ?, ?)",
+        "insert or ignore into grants (hash, ticket, run_id, run_attempt, expires, cap, spent, uploads_left, revoked, inflight) values (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
       )
-      .bind(g.hash, g.ticket, g.run_id, g.expires, g.cap, g.spent, g.uploads_left)
+      .bind(g.hash, g.ticket, g.run_id, g.run_attempt, g.expires, g.cap, g.spent, g.uploads_left)
       .run();
+    return r.meta.changes > 0;
   }
 
   getGrant(hash: string) {
     return this.db.prepare("select * from grants where hash = ?").bind(hash).first<Grant>();
   }
 
-  async spendGrant(hash: string, usd: number) {
+  // Held before forwarding, so concurrent calls can't all squeeze under the cap.
+  async reserve(hash: string, usd: number) {
+    const r = await this.db
+      .prepare(
+        "update grants set spent = spent + ?, inflight = inflight + 1 where hash = ? and revoked = 0 and spent + ? <= cap and inflight < 2",
+      )
+      .bind(usd, hash, usd)
+      .run();
+    return r.meta.changes > 0;
+  }
+
+  async settle(hash: string, reserved: number, actual: number) {
     await this.db
-      .prepare("update grants set spent = spent + ? where hash = ?")
-      .bind(usd, hash)
+      .prepare(
+        "update grants set spent = spent - ? + ?, inflight = max(inflight - 1, 0) where hash = ?",
+      )
+      .bind(reserved, actual, hash)
       .run();
   }
 
   async useUpload(hash: string) {
     const r = await this.db
       .prepare(
-        "update grants set uploads_left = uploads_left - 1 where hash = ? and uploads_left > 0",
+        "update grants set uploads_left = uploads_left - 1 where hash = ? and uploads_left > 0 and revoked = 0",
       )
       .bind(hash)
       .run();
