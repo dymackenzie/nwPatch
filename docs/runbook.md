@@ -16,7 +16,7 @@
 
 ## Runs on a lead's plan
 
-Only a connected lead's own press of "Fix with my Claude plan" or "Run the follow-up with my Claude plan" starts one, and it always runs on that person's plan, never anyone else's: Anthropic's terms only let a subscriber run Claude Code for their own work, and anything other people trigger uses the API key. Each press allows one run. A fix made on a plan never follows up by itself: replies in its thread get the follow-up button instead. A lead's Fix it anyway or Retry always runs on the API. Each plan runs one job at a time (its own concurrency group), so one busy lead's runs queue while others' go ahead. If a run's build fails to reach a host, add it to the area's `egress` list in the target file. To connect or disconnect a lead, see setup step 12.
+Only a connected lead's own press of "Fix with my Claude plan" or "Run the follow-up with my Claude plan" starts one, and it always runs on that person's plan, never anyone else's: Anthropic's terms only let a subscriber run Claude Code for their own work, and anything other people trigger uses the API key. Each press allows one run. A fix made on a plan never follows up by itself: replies in its thread get the follow-up button instead. A lead's Fix it anyway or Retry always runs on the API. Several runs can share one plan; all fix jobs on a target, API and plan, are held to 3 at once, and a press past that gets told to try again. A plan that hits its usage limit mid-run leaves the ticket waiting with the buttons and a note with the reset time, not failed. If a run's build fails to reach a host, add it to the area's `egress` list in the target file. To connect or disconnect a lead, see setup step 12.
 
 ## Re-enable the watcher's cron
 
