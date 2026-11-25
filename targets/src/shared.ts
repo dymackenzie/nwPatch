@@ -75,6 +75,7 @@ export type Ticket = {
   running_at: string | null;
   // subscription: started by the plan owner's own button press, on their Claude plan.
   auth: "api" | "subscription";
+  plan_owner: string | null;
   created_at: string;
   updated_at: string;
 };
