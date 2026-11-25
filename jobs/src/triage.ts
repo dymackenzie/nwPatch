@@ -101,8 +101,10 @@ export type Report = {
   text: string;
   author: string;
   is_lead: boolean;
+  // url is the Slack file, so a ticket can point at its images without holding the bytes.
   files: {
     path?: string;
+    url?: string;
     name?: string;
     mimetype?: string;
     w?: number | null;
@@ -134,7 +136,7 @@ Kinds:
 
 Return no items at all for praise, chatter, thanks, jokes, pings (@group), coordination between people that doesn't ask for a change to the site ("can you send testimonials by tomorrow"), status questions, decisions or confirmations ("it's done", "we are keeping ubc", "changes are made"), and agreement with an earlier suggestion ("good idea", "+1"). A short reply that only adds to the message above it ("but the behaviour on www is diff") adds nothing new: no items.
 
-A request for a change to the site is a report even when it's addressed to a teammate ("@x can you add In-Person Event next to the date?"). A few words plus a screenshot ("Half screen sizes cause cutoff") is a report too: use the screenshot or the thread for the section, or "unknown". Use duplicate only when the same problem is already an open ticket.
+A request for a change to the site is a report even when it's addressed to a teammate ("@x can you add In-Person Event next to the date?"). A reply with a screenshot (even one the bot couldn't load) and any problem wording (cut off, cutoff, broken, overlaps, off-centre, can't read) is always a report, however short: "Half screen sizes cause cutoff" is one item. Use the screenshot or the thread for the section, or "unknown". If it's the same problem as an open ticket (often one from the message just before), return it as a duplicate of that ticket so its screenshot joins it; never return nothing for it.
 
 One message often lists many things; split every distinct point into its own item, keeping the section headings it uses. Sub-bullets that are a separate point are separate items. Several items with the same cause (particles over text in several sections) each get the same short same_cause slug, like "particles-over-text"; leave same_cause null otherwise.
 

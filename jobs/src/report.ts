@@ -91,6 +91,15 @@ function statusText(open: OpenTicket[]) {
   return `Right now: ${prs} with a draft PR open, ${merged} merged and waiting on the deploy, ${waiting} being worked on, ${leads} with a person. Fixes go up once their PR is reviewed and merged.`;
 }
 
+// The Slack files behind an item's image indexes (stills from recordings stay in triage).
+export function imageRefs(r: Pick<Loaded, "files">, indexes: number[]) {
+  const seen = r.files.filter((f) => f.path);
+  return indexes.flatMap((i) => {
+    const f = seen[i];
+    return f?.url && !f.name?.endsWith("(still)") ? [{ name: f.name ?? "image", url: f.url }] : [];
+  });
+}
+
 export async function report(dir: string) {
   const r = readJson<Loaded>(join(dir, "report.json"));
   const t = readJson<Triaged>(join(dir, "items.json"));
@@ -145,9 +154,22 @@ export async function report(dir: string) {
   for (const it of t.items) {
     if (it.kind === "not_site") continue;
     const dupe = it.duplicate_of ? await api<Ticket>(`/tickets/${it.duplicate_of}`) : null;
+    const images = imageRefs(r, it.images);
     if (it.kind === "duplicate" && dupe) {
-      if (dupe.channel && dupe.thread_ts)
-        await post(dupe.channel, dupe.thread_ts, `Reported again: <${link}|message>.`);
+      // Same problem again: its screenshots join the first ticket instead of opening another.
+      if (images.length) {
+        const also = [
+          ...JSON.parse(dupe.also || "[]"),
+          { message_id: r.message_id, files: images },
+        ];
+        await api(`/tickets/${dupe.id}`, { method: "PATCH", body: { also: JSON.stringify(also) } });
+      }
+      if (dupe.channel && dupe.thread_ts) {
+        const shots = images.length
+          ? ` with ${images.length === 1 ? "a screenshot" : `${images.length} screenshots`}`
+          : "";
+        await post(dupe.channel, dupe.thread_ts, `Reported again${shots}: <${link}|message>.`);
+      }
       continue;
     }
     const area = target.areas.find((a) => a.id === it.area) ?? (target.areas[0] as Area);
@@ -160,7 +182,7 @@ export async function report(dir: string) {
       browser: it.browser,
       viewport: it.viewport,
       summary: it.summary,
-      item: JSON.stringify(it),
+      item: JSON.stringify({ ...it, image_files: images }),
       needs_art: it.needs_art ? 1 : 0,
     };
 
