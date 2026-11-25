@@ -20,6 +20,7 @@ import {
   newTicket,
   OUTSIDE,
   OWNER,
+  OWNER2,
   oidcKit,
   QA,
   slackRequest,
@@ -1244,7 +1245,7 @@ describe("github dispatch", () => {
   });
 });
 
-describe("fixes on the owner's Claude plan", () => {
+describe("fixes on a lead's own Claude plan", () => {
   const press = (user: string, action_id: string, value: string) =>
     interaction({
       type: "block_actions",
@@ -1269,7 +1270,7 @@ describe("fixes on the owner's Claude plan", () => {
       t = (await s.updateTicket(t.id, { state: state as "routed" })) as Ticket;
     if (auth === "subscription") await s.setAuth(t.id, "subscription");
     const made = makeDeps(s);
-    made.deps.owner = OWNER;
+    made.deps.planOwners = [OWNER, OWNER2];
     const replies: string[] = [];
     made.deps.fetcher = async (_u, init) => {
       replies.push(JSON.parse(String(init?.body)).text);
@@ -1280,30 +1281,56 @@ describe("fixes on the owner's Claude plan", () => {
       await app.fetch(await slackRequest("/slack/interactions", press(user, action, value)));
       await made.settle();
     };
+    const claim = (run: string, kind = "fix") =>
+      app.fetch(
+        api(`/tickets/${t.id}/claim-press`, {
+          method: "POST",
+          body: JSON.stringify({ run_id: run, kind }),
+        }),
+      );
     const noPlanRuns = () => made.dispatched.every((x) => x.payload.auth === undefined);
-    return { s, t, app, click, replies, noPlanRuns, ...made };
+    return { s, t, app, click, claim, replies, noPlanRuns, ...made };
   }
 
-  it("only lets the owner press it, and records the press", async () => {
-    const { s, t, click, replies, dispatched } = await setup();
+  it("refuses a lead who hasn't connected a plan, with the setup link", async () => {
+    const { click, replies, dispatched } = await setup();
     await click(LEAD, "fix_subscription");
-    expect(replies).toEqual(["Only name-U0OWNER001 can start this."]);
+    expect(replies).toEqual([
+      "Connect your Claude plan first: <https://docs.test/setup|how to connect it>.",
+    ]);
     expect(dispatched).toEqual([]);
-    await click(OWNER, "fix_subscription");
+  });
+
+  it("runs on the presser's own plan: the claim names them, and no one else", async () => {
+    const { s, t, click, claim, dispatched } = await setup();
+    await click(OWNER2, "fix_subscription");
+    // The dispatch carries no owner; the run learns it only from the claim.
     expect(dispatched).toEqual([
       { type: "fix", payload: { ticket_id: t.id, target: T, auth: "subscription" } },
     ]);
-    expect((await s.getTicket(t.id))?.auth).toBe("subscription");
-    expect(
-      await env.DB.prepare("select count(*) as n from presses where user = ?")
-        .bind(OWNER)
-        .first("n"),
-    ).toBe(1);
+    const res = await claim("r1");
+    expect(await res.json()).toEqual({ owner: OWNER2 });
+    expect((await s.getTicket(t.id))?.plan_owner).toBe(OWNER2);
   });
 
-  it("is off with no owner set", async () => {
+  it("never falls back to another connected plan when the presser's is gone", async () => {
+    const { deps, click, claim } = await setup();
+    await click(OWNER2, "fix_subscription");
+    deps.planOwners = [OWNER];
+    expect((await claim("r1")).status).toBe(409);
+  });
+
+  it("lets each press start exactly one run", async () => {
+    const { click, claim } = await setup();
+    expect((await claim("r0")).status).toBe(409);
+    await click(OWNER, "fix_subscription");
+    expect((await claim("r1")).status).toBe(200);
+    expect((await claim("r2")).status).toBe(409);
+  });
+
+  it("is off with an empty list", async () => {
     const { deps, click, replies, dispatched } = await setup();
-    deps.owner = null;
+    deps.planOwners = [];
     await click(OWNER, "fix_subscription");
     expect(replies[0]).toContain("turned off");
     expect(dispatched).toEqual([]);
@@ -1326,7 +1353,6 @@ describe("fixes on the owner's Claude plan", () => {
     );
     await settle();
     expect(dispatched).toEqual([]);
-    // A lead's Retry runs it on the API, never the plan.
     await s.updateTicket(t.id, { state: "queued" });
     await s.updateTicket(t.id, { state: "failed", error: "x" });
     await click(LEAD, "retry");
@@ -1348,8 +1374,8 @@ describe("fixes on the owner's Claude plan", () => {
     expect(noPlanRuns()).toBe(true);
   });
 
-  it("asks the owner before a follow-up on a plan-made fix, and starts it on their press", async () => {
-    const { s, t, app, click, calls, dispatched, settle, noPlanRuns } = await setup(
+  it("asks before a follow-up on a plan-made fix, and starts it on a connected lead's press", async () => {
+    const { s, t, app, click, calls, dispatched, settle, claim } = await setup(
       "queued",
       "subscription",
     );
@@ -1371,11 +1397,12 @@ describe("fixes on the owner's Claude plan", () => {
     await settle();
     expect(dispatched).toEqual([]);
     expect(
-      calls.some((c) => JSON.stringify(c.args.blocks ?? "").includes("followup_subscription")),
+      calls.some((c) =>
+        JSON.stringify(c.args.blocks ?? "").includes("Run the follow-up with my Claude plan"),
+      ),
     ).toBe(true);
     await click(LEAD, "followup_subscription", `${t.id}|701.000`);
     expect(dispatched).toEqual([]);
-    expect(noPlanRuns()).toBe(true);
     await click(OWNER, "followup_subscription", `${t.id}|701.000`);
     expect(dispatched).toEqual([
       {
@@ -1383,21 +1410,7 @@ describe("fixes on the owner's Claude plan", () => {
         payload: { ticket_id: t.id, ts: "701.000", target: T, auth: "subscription" },
       },
     ]);
-  });
-
-  it("lets each press start exactly one run, and only for a plan ticket", async () => {
-    const { t, app, click } = await setup();
-    const claim = (run: string, id = t.id) =>
-      app.fetch(
-        api(`/tickets/${id}/claim-press`, {
-          method: "POST",
-          body: JSON.stringify({ run_id: run, kind: "fix" }),
-        }),
-      );
-    expect((await claim("r1")).status).toBe(409);
-    await click(OWNER, "fix_subscription");
-    expect((await claim("r1")).status).toBe(204);
-    expect((await claim("r2")).status).toBe(409);
+    expect(await (await claim("r9", "followup")).json()).toEqual({ owner: OWNER });
   });
 
   it("waits with the plan button when the API path can't run", async () => {
@@ -1407,7 +1420,14 @@ describe("fixes on the owner's Claude plan", () => {
     expect(dispatched).toEqual([]);
     expect((await s.getTicket(t.id))?.state).toBe("routed");
     expect(
-      calls.some((c) => JSON.stringify(c.args.blocks ?? "").includes("fix_subscription")),
+      calls.some((c) => JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan")),
     ).toBe(true);
+  });
+
+  it("tells the jobs whether the buttons are on", async () => {
+    const { app, deps } = await setup();
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: true });
+    deps.planOwners = [];
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: false });
   });
 });

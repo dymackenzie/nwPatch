@@ -12,6 +12,7 @@ export const QA = "C0GENERAL1";
 export const OUTSIDE = "C0NOTIN001";
 export const DESIGNER = "U0DESIGN01";
 export const OWNER = "U0OWNER001";
+export const OWNER2 = "U0OWNER002";
 
 export const target: Target = {
   ...(shipped[0] as Target),
@@ -70,7 +71,8 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     },
     oidc: OIDC,
     proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
-    owner: null,
+    planOwners: [],
+    planDocs: "https://docs.test/setup",
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };
