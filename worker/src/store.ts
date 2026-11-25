@@ -103,6 +103,14 @@ export interface Store {
   reserve(hash: string, usd: number): Promise<boolean>;
   settle(hash: string, reserved: number, actual: number): Promise<void>;
   useUpload(hash: string): Promise<boolean>;
+  setAuth(ticket: string, auth: Ticket["auth"]): Promise<void>;
+  addPress(p: { ticket: string; user: string; kind: "fix" | "followup" }): Promise<void>;
+  claimPress(
+    ticket: string,
+    kind: "fix" | "followup",
+    runId: string,
+    since: string,
+  ): Promise<boolean>;
 }
 
 const now = () => new Date().toISOString();
@@ -452,6 +460,32 @@ export class D1Store implements Store {
         "update grants set uploads_left = uploads_left - 1 where hash = ? and uploads_left > 0 and revoked = 0",
       )
       .bind(hash)
+      .run();
+    return r.meta.changes > 0;
+  }
+
+  // Not in TICKET_FIELDS, so only the Worker's own button handlers can change how a ticket runs.
+  async setAuth(ticket: string, auth: Ticket["auth"]) {
+    await this.db
+      .prepare("update tickets set auth = ?, updated_at = ? where id = ?")
+      .bind(auth, now(), ticket)
+      .run();
+  }
+
+  async addPress(p: { ticket: string; user: string; kind: "fix" | "followup" }) {
+    await this.db
+      .prepare("insert into presses (id, ticket, user, kind, at) values (?, ?, ?, ?, ?)")
+      .bind(newId(), p.ticket, p.user, p.kind, now())
+      .run();
+  }
+
+  // One press, one run: the newest unused press is spent by the first run that claims it.
+  async claimPress(ticket: string, kind: "fix" | "followup", runId: string, since: string) {
+    const r = await this.db
+      .prepare(
+        "update presses set used_run = ? where id = (select id from presses where ticket = ? and kind = ? and used_run is null and at > ? order by at desc limit 1)",
+      )
+      .bind(runId, ticket, kind, since)
       .run();
     return r.meta.changes > 0;
   }

@@ -22,6 +22,8 @@ export type Deps = {
   };
   oidc: OidcConfig;
   proxy: ProxyConfig;
+  // The Slack user whose Claude plan can run fixes, or null when that's turned off.
+  owner: string | null;
   defer: (p: Promise<unknown>) => void;
   fetcher?: typeof fetch;
 };
@@ -105,6 +107,40 @@ const note = (d: Deps, t: Ticket, text: string, blocks?: unknown[]) =>
     ? d.slack.call("chat.postMessage", { channel: t.channel, thread_ts: t.thread_ts, text, blocks })
     : Promise.resolve();
 
+const button = (text: string, action_id: string, value: string) => ({
+  type: "button",
+  text: { type: "plain_text", text },
+  action_id,
+  value,
+});
+
+async function ownerName(d: Deps) {
+  if (!d.owner) return "";
+  const { user } = await d.slack.call<{
+    user: { real_name?: string; profile?: { display_name?: string } };
+  }>("users.info", { user: d.owner });
+  return user.profile?.display_name || user.real_name || "the owner";
+}
+
+// A plan button only the owner can use. Pressing it is the only way a subscription run starts.
+export async function planBlocks(d: Deps, text: string, value: string, kind: "fix" | "followup") {
+  const name = slackText(await ownerName(d));
+  const label = kind === "fix" ? `Fix with ${name}'s plan` : `Run the follow-up on ${name}'s plan`;
+  return [
+    { type: "section", text: { type: "mrkdwn", text } },
+    {
+      type: "actions",
+      elements: [
+        button(
+          label.slice(0, 75),
+          kind === "fix" ? "fix_subscription" : "followup_subscription",
+          value,
+        ),
+      ],
+    },
+  ];
+}
+
 async function budgetState(d: Deps, target: Target) {
   const paused = (await d.store.getSetting(`paused:${target.id}`)) === "1";
   const over = (await d.store.spentToday(target.id)) >= target.budgets.per_day_usd;
@@ -122,8 +158,26 @@ export async function drainQueue(d: Deps, target: Target) {
   let branches = open.filter(
     (t) => t.branch && ["running", "pr_open", "merged"].includes(t.state),
   ).length;
-  for (const t of open.filter((x) => x.state === "queued" && !x.dispatched_at)) {
+  // Subscription tickets never start from here: only the owner's own press dispatches those.
+  for (const t of open.filter(
+    (x) => x.state === "queued" && !x.dispatched_at && x.auth !== "subscription",
+  )) {
     if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
+    // The API path can't run: with a plan owner set, the ticket waits with their button instead.
+    const noApi = !d.secrets.anthropic || (over && !t.force);
+    if (noApi && d.owner) {
+      const why = d.secrets.anthropic
+        ? "Today's budget is used up"
+        : "The bot has no API key right now";
+      await d.store.updateTicket(t.id, { state: "routed" });
+      await note(
+        d,
+        t,
+        why,
+        await planBlocks(d, `${why}, so this waits for a person.`, t.id, "fix"),
+      );
+      continue;
+    }
     if (!t.force && (paused || over)) continue;
     await d.dispatch("fix", { ticket_id: t.id, target: target.id });
     await d.store.updateTicket(t.id, { dispatched_at: new Date().toISOString() });
@@ -138,6 +192,8 @@ async function tryFollowup(d: Deps, t: Ticket) {
   const pending = await d.store.getSetting(`followup_pending:${t.id}`);
   const target = targetOf(d, t);
   if (!pending || !target || t.state !== "pr_open") return null;
+  // A fix made on the owner's plan only follows up on the owner's own press.
+  if (t.auth === "subscription") return "plan";
   const { paused, over } = await budgetState(d, target);
   if (paused) return "paused";
   if (over) return "budget";
@@ -159,8 +215,10 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket) {
   const target = targetOf(d, after);
   if (after.state === "failed") {
     const why = slackText(after.error ?? "the job failed");
+    const plan = d.owner ? (await planBlocks(d, "", after.id, "fix"))[1] : null;
     await note(d, after, `This one stopped: ${why}.`, [
       { type: "section", text: { type: "mrkdwn", text: `This one stopped: ${why}.` } },
+      ...(plan ? [plan] : []),
       {
         type: "actions",
         elements: [
@@ -221,6 +279,11 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
       await note(d, open, "The bot is paused, so this follow-up waits for `/hotfix resume`.");
     if (why === "budget")
       await note(d, open, "Today's budget is used up, so this follow-up waits until tomorrow.");
+    if (why === "plan" && d.owner) {
+      const text =
+        "This fix ran on the owner's plan, so its follow-ups only start when they press this.";
+      await note(d, open, text, await planBlocks(d, text, `${open.id}|${e.ts}`, "followup"));
+    }
     return;
   }
   // A designer's frame on a design call reruns the design check against it.
@@ -368,10 +431,48 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
   }
 }
 
+// The owner's own press, and nothing else, starts a run on their Claude plan. The press is recorded
+// so prepare can check it, and each one allows exactly one run.
+async function onPlanButton(
+  d: Deps,
+  p: Interaction,
+  action: { action_id: string; value: string },
+  reply: (text: string) => Promise<unknown>,
+) {
+  if (!d.owner) return reply("Fixing on a Claude plan is turned off.");
+  if (p.user.id !== d.owner) return reply(`Only ${await ownerName(d)} can start this.`);
+  const [id = "", ts] = action.value.split("|");
+  const t = await d.store.getTicket(id);
+  const target = t && targetOf(d, t);
+  if (!t || !target) return reply("That ticket is gone.");
+  if (action.action_id === "followup_subscription") {
+    if (t.state !== "pr_open" || !ts)
+      return reply(`This ticket is ${t.state}, so there's no follow-up to run.`);
+    await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "followup" });
+    await d.dispatch("followup", { ticket_id: t.id, ts, target: target.id, auth: "subscription" });
+    await d.store.setSetting(`followup_at:${t.id}`, String(Date.now()));
+    await d.store.deleteSetting(`followup_pending:${t.id}`);
+    return note(d, t, `<@${p.user.id}> started the follow-up on their plan.`);
+  }
+  const waiting = t.state === "queued" && !t.dispatched_at;
+  if (!waiting && !canMove(t.state, "queued"))
+    return reply(`This ticket is ${t.state}, so there's nothing to start.`);
+  await d.store.setAuth(t.id, "subscription");
+  await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "fix" });
+  // Marked dispatched first, so the queue never picks it up as an API run in between.
+  const stamp = { dispatched_at: new Date().toISOString() };
+  await (waiting ? d.store.updateTicket(t.id, stamp) : move(d, t, { state: "queued", ...stamp }));
+  await d.dispatch("fix", { ticket_id: t.id, target: target.id, auth: "subscription" });
+  return note(d, t, `<@${p.user.id}> started a fix on their plan.`);
+}
+
 async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promise<unknown>) {
   if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   const action = p.actions?.[0];
   if (!action) return;
+  if (action.action_id === "fix_subscription" || action.action_id === "followup_subscription") {
+    return onPlanButton(d, p, action, reply);
+  }
   const t = await d.store.getTicket(action.value);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
@@ -382,6 +483,8 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     if (!canMove(t.state, "queued"))
       return reply(`This ticket is ${t.state}, so there's nothing to start.`);
     await note(d, t, `<@${user}> started a fix. A job is on its way.`);
+    // A lead's Fix it anyway or Retry always runs on the API, even for a ticket the owner ran before.
+    await d.store.setAuth(t.id, "api");
     await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });
     return;
   }
@@ -731,6 +834,25 @@ export function createApp(d: Deps) {
     if (!t) return c.notFound();
     await d.store.setInputs(t.id, JSON.stringify(await c.req.json()));
     return c.body(null, 204);
+  });
+
+  // prepare asks here before a subscription run: is there an unused press by the owner for this?
+  api.post("/tickets/:id/claim-press", async (c) => {
+    const t = await d.store.getTicket(c.req.param("id"));
+    const { run_id, kind } = await c.req.json<{ run_id?: string; kind?: string }>();
+    if (
+      !t ||
+      !d.owner ||
+      t.auth !== "subscription" ||
+      !run_id ||
+      (kind !== "fix" && kind !== "followup")
+    ) {
+      return c.text("no press", 409);
+    }
+    const since = new Date(Date.now() - 3_600_000).toISOString();
+    return (await d.store.claimPress(t.id, kind, run_id, since))
+      ? c.body(null, 204)
+      : c.text("no press", 409);
   });
 
   api.get("/state/:target", async (c) => {

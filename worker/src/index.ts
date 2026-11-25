@@ -23,6 +23,8 @@ type Env = {
   OIDC_JWKS_URL?: string;
   PROXY_MODELS: string;
   PROXY_MAX_TOKENS: string;
+  // The Slack user id whose Claude plan can run fixes. Empty turns that off.
+  SUBSCRIPTION_OWNER?: string;
 };
 
 function deps(env: Env, ctx: ExecutionContext): Deps {
@@ -46,6 +48,7 @@ function deps(env: Env, ctx: ExecutionContext): Deps {
       workflow: "ticket.yml",
       jwksUrl: env.OIDC_JWKS_URL,
     },
+    owner: env.SUBSCRIPTION_OWNER || null,
     proxy: { models: env.PROXY_MODELS.split(","), maxTokens: Number(env.PROXY_MAX_TOKENS) },
     defer: (p) =>
       ctx.waitUntil(

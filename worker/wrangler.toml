@@ -15,6 +15,8 @@ OIDC_AUDIENCE = "hotfix-bot"
 # What the fix agent may call through /anthropic: its own model and the small one Claude Code uses.
 PROXY_MODELS = "claude-opus-5-5,claude-haiku-5-5"
 PROXY_MAX_TOKENS = "32000"
+# The Slack user id whose Claude plan can run fixes, by their own button press only. Empty is off.
+SUBSCRIPTION_OWNER = ""
 
 [[d1_databases]]
 binding = "DB"
