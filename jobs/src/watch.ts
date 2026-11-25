@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { previews } from "./adapters.ts";
 import { api, github, post, react, slackUpload, type Ticket } from "./lib.ts";
 import { splitMessageId } from "./publish.ts";
 import { shot } from "./shot.ts";
-import { PHONE, parseViewport } from "./viewport.ts";
+import { defaultViewport, parseViewport } from "./viewport.ts";
 
 type Pr = {
   state: "open" | "closed";
@@ -18,16 +19,36 @@ type Pr = {
 };
 const PREVIEW_GRACE = 15 * 60_000;
 
+// Browsers only get installed when a screenshot is actually due.
+let browsers = !process.env.CI;
+function ensureBrowsers() {
+  if (browsers) return;
+  execFileSync(
+    "pnpm",
+    [
+      "--filter",
+      "@nwplus/hotfix-jobs",
+      "exec",
+      "playwright",
+      "install",
+      "--with-deps",
+      "chromium",
+      "webkit",
+    ],
+    { stdio: "inherit" },
+  );
+  browsers = true;
+}
+
 async function screenshot(url: string, t: Ticket, title: string) {
   if (!t.channel || !t.thread_ts) return;
   const out = join(mkdtempSync(join(tmpdir(), "watch-")), "shot.png");
-  const viewport = parseViewport(t.viewport) ?? PHONE;
-  const section = t.section?.split(", ")[0];
   try {
+    ensureBrowsers();
     await shot({
       url,
-      viewport,
-      section,
+      viewport: parseViewport(t.viewport) ?? defaultViewport(t.device),
+      section: t.section?.split(", ")[0],
       out,
       browser: t.device === "phone" ? "webkit" : "chromium",
     });
@@ -66,17 +87,45 @@ async function syncPr(target: Target) {
   }).catch(() => null); // nothing to sync is a 422; fine
 }
 
-export async function watch(t: Ticket, now = Date.now()) {
+// A state change the Worker refuses (someone else already moved it) means there's nothing to post.
+async function move(t: Ticket, body: Record<string, unknown>) {
+  try {
+    await api(`/tickets/${t.id}`, { method: "PATCH", body });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function watch(ticketId: string, now = Date.now()) {
+  // Fetched fresh, right before acting, so a second watcher run doesn't post the same thing again.
+  const t = await api<Ticket>(`/tickets/${ticketId}`);
+  if (!t?.pr_number) return;
   const target = getTarget(t.target);
   const area = target.areas.find((a) => a.id === t.area) ?? (target.areas[0] as Area);
-  if (!t.pr_number) return;
   const pr = await github<Pr>(`/repos/${target.repo}/pulls/${t.pr_number}`);
   const say = (text: string) =>
     t.channel && t.thread_ts ? post(t.channel, t.thread_ts, text) : null;
 
+  // A lead closed the ticket: close the bot's PR too, and say why on it.
+  if (t.state === "closed") {
+    if (pr.state === "open") {
+      await github(`/repos/${target.repo}/issues/${t.pr_number}/comments`, {
+        method: "POST",
+        body: {
+          body: "Closing: this ticket was closed in Slack (fixed another way, claimed, or not a bug).",
+        },
+      });
+      await github(`/repos/${target.repo}/pulls/${t.pr_number}`, {
+        method: "PATCH",
+        body: { state: "closed" },
+      });
+    }
+    return;
+  }
+
   if (pr.state === "closed" && !pr.merged) {
-    if (t.state === "pr_open") {
-      await api(`/tickets/${t.id}`, { method: "PATCH", body: { state: "closed" } });
+    if (t.state === "pr_open" && (await move(t, { state: "closed" }))) {
       await say("The PR was closed without merging, so this ticket is closed.");
       await syncReactions(t.message_id);
     }
@@ -84,77 +133,78 @@ export async function watch(t: Ticket, now = Date.now()) {
   }
 
   if (pr.state === "open" && t.state === "pr_open") {
-    if (!t.preview_url) {
-      const url = await previews[area.preview](target.repo, t.pr_number);
-      if (url) {
-        await api(`/tickets/${t.id}`, { method: "PATCH", body: { preview_url: url } });
-        await say(`Preview: ${url}`);
-        if (area.deployed_screenshots === "preview-and-live")
-          await screenshot(url, t, `Preview at ${t.viewport ?? "393x852"}`);
-      } else if (
-        !t.preview_warned &&
-        t.pr_opened_at &&
-        now - Date.parse(t.pr_opened_at) > PREVIEW_GRACE
-      ) {
-        await api(`/tickets/${t.id}`, { method: "PATCH", body: { preview_warned: 1 } });
-        await say(
-          "No preview link after 15 minutes. The shared preview site may be out of channels (50 max), so check the PR's checks.",
-        );
-      }
+    if (t.preview_url) return;
+    const url = await previews[area.preview.adapter](target.repo, t.pr_number, area.preview.site);
+    if (url) {
+      if (!(await move(t, { preview_url: url }))) return;
+      await say(`Preview: ${url}`);
+      if (area.deployed_screenshots === "preview-and-live")
+        await screenshot(url, t, `Preview at ${t.viewport ?? "the report's size"}`);
+    } else if (
+      // With an environment gate the preview waits on a lead's approval, so silence is expected.
+      target.pr_gate === "none" &&
+      !t.preview_warned &&
+      t.pr_opened_at &&
+      now - Date.parse(t.pr_opened_at) > PREVIEW_GRACE &&
+      (await move(t, { preview_warned: 1 }))
+    ) {
+      await say(
+        "No preview link after 15 minutes. The shared preview site may be out of channels (50 max), so check the PR's checks.",
+      );
     }
     return;
   }
 
-  if (pr.merged && t.state === "pr_open") {
-    await api(`/tickets/${t.id}`, { method: "PATCH", body: { state: "merged" } });
-    t.state = "merged";
+  let state = t.state;
+  if (pr.merged && state === "pr_open" && (await move(t, { state: "merged" }))) {
+    state = "merged";
     await say("Merged. Waiting for the deploy.");
   }
-  if (t.state === "merged" && pr.merge_commit_sha && area.deploy_workflow) {
-    const runs = await github<{ workflow_runs: { status: string; conclusion: string | null }[] }>(
-      `/repos/${target.repo}/actions/workflows/${area.deploy_workflow}/runs?branch=${pr.base.ref}&head_sha=${pr.merge_commit_sha}`,
-    );
-    const run = runs.workflow_runs[0];
-    if (run?.status !== "completed") return;
-    if (run.conclusion !== "success") {
-      await api(`/tickets/${t.id}`, {
-        method: "PATCH",
-        body: { state: "failed", error: "deploy failed" },
-      });
-      await say("The deploy after the merge failed. Check the repo's deploy workflow.");
-      return;
-    }
-    await api(`/tickets/${t.id}`, { method: "PATCH", body: { state: "live" } });
-    const live = siteUrl(target, area);
-    await say(`Live on ${live}`);
-    if (area.deployed_screenshots !== "never") await screenshot(live, t, "Live");
-    await syncReactions(t.message_id);
-    if (target.phase === "live") await syncPr(target);
+  if (state !== "merged" || !pr.merge_commit_sha || !area.deploy_workflow) return;
+  const runs = await github<{ workflow_runs: { status: string; conclusion: string | null }[] }>(
+    `/repos/${target.repo}/actions/workflows/${area.deploy_workflow}/runs?branch=${encodeURIComponent(pr.base.ref)}&head_sha=${pr.merge_commit_sha}`,
+  );
+  const run = runs.workflow_runs[0];
+  if (run?.status !== "completed") return;
+  if (run.conclusion !== "success") {
+    await move(t, { state: "failed", error: "the deploy after the merge failed" });
+    return;
   }
+  if (!(await move(t, { state: "live" }))) return;
+  const live = siteUrl(target, area);
+  await say(`Live on ${live}`);
+  if (area.deployed_screenshots !== "never") await screenshot(live, t, "Live");
+  await syncReactions(t.message_id);
+  if (target.phase === "live") await syncPr(target);
+}
+
+// Every open PR, merged ticket, and recently closed ticket with a PR, on the given target or all.
+export async function due(targetId?: string) {
+  const ids: string[] = [];
+  const recent = new Date(Date.now() - 2 * 86_400_000).toISOString();
+  for (const t of loadTargets().filter(
+    (x) => x.phase !== "frozen" && (!targetId || x.id === targetId),
+  )) {
+    for (const x of await api<Ticket[]>(`/tickets?target=${t.id}`)) {
+      if (!x.pr_number) continue;
+      if (
+        x.state === "pr_open" ||
+        x.state === "merged" ||
+        (x.state === "closed" && x.updated_at > recent)
+      )
+        ids.push(x.id);
+    }
+  }
+  return ids;
 }
 
 if (import.meta.main) {
-  const id = process.argv[2];
-  let tickets: Ticket[];
-  if (id && id !== "all") {
-    const t = await api<Ticket>(`/tickets/${id}`);
-    tickets = t ? [t] : [];
-  } else {
-    // The cron backstop: every open PR and merged ticket on every live target.
-    tickets = [];
-    for (const t of loadTargets().filter((x) => x.phase !== "frozen")) {
-      tickets.push(
-        ...(await api<Ticket[]>(`/tickets?target=${t.id}&open=1`)).filter(
-          (x) => x.state === "pr_open" || x.state === "merged",
-        ),
-      );
-    }
-  }
-  for (const t of tickets) {
+  const arg = process.argv[2];
+  for (const id of await due(arg && arg !== "all" ? arg : undefined)) {
     try {
-      await watch(t);
+      await watch(id);
     } catch (e) {
-      console.error(`watch ${t.id}: ${e instanceof Error ? e.message : "failed"}`);
+      console.error(`watch ${id}: ${e instanceof Error ? e.message : "failed"}`);
     }
   }
 }
