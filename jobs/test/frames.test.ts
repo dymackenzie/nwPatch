@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { bandRows } from "../src/frame.ts";
 import {
   indexPack,
@@ -7,6 +7,7 @@ import {
   parseFigmaLink,
   pickFrame,
   refresh,
+  slackPack,
 } from "../src/frames.ts";
 
 const file = (name: string, created: number, width: number, height: number): PackFile => ({
@@ -22,6 +23,23 @@ describe("frame pack labels", () => {
     expect(labelFor("iPhone 16 - 1.png", 393, 10582)).toBe("phone-page");
     expect(labelFor("Navbar Hover.png", 1531, 120)).toBe("navbar-hover-desktop");
     expect(labelFor("FAQ expanded mobile.png", 393, 900)).toBe("faq-expanded-phone");
+  });
+
+  it("gives tablet frames their own bucket", () => {
+    expect(labelFor("iPad.png", 820, 9000)).toBe("tablet-page");
+    const pack = indexPack([file("Handoff.png", 1, 1531, 12234), file("iPad.png", 2, 820, 9000)]);
+    expect(pickFrame(pack, "faq", "tablet")?.label).toBe("tablet-page");
+  });
+
+  it("indexes the newest per name, then per label", () => {
+    const pack = indexPack([
+      file("Handoff.png", 5, 1531, 12000),
+      file("Handoff.png", 1, 1531, 300),
+      file("Old page.png", 3, 1531, 9000),
+    ]);
+    // The newer Handoff.png (a page) replaces the older one (a state frame), then beats Old page.
+    expect(pack.get("desktop-page")?.created).toBe(5);
+    expect(pack.get("handoff-desktop")).toBeUndefined();
   });
 
   it("keeps the newest file per label and honours overrides", () => {
@@ -44,8 +62,8 @@ describe("frame pack labels", () => {
       file("Handoff.png", 1, 1531, 12234),
       file("Navbar Hover.png", 2, 1531, 120),
     ]);
-    expect(pickFrame(pack, "navbar", "laptop", "hover")?.label).toBe("navbar-hover-desktop");
-    expect(pickFrame(pack, "faq", "laptop")?.label).toBe("desktop-page");
+    expect(pickFrame(pack, "navbar", "desktop", "hover")?.label).toBe("navbar-hover-desktop");
+    expect(pickFrame(pack, "faq", "desktop")?.label).toBe("desktop-page");
     expect(pickFrame(pack, "faq", "phone")).toBeNull();
     const withSection = indexPack([
       file("Handoff.png", 1, 1531, 12234),
@@ -175,15 +193,40 @@ describe("frame refresh against a mocked Figma", () => {
     expect(again.status).toBe("checked-recently");
   });
 
-  it("keeps the old pack on a 429 and says so", async () => {
+  it("waits out a 429's Retry-After and carries on", async () => {
+    const { calls, fetcher } = mock("v3");
+    let limited = 0;
+    const flaky = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes("/images/") && limited++ === 0)
+        return new Response("", { status: 429, headers: { "retry-after": "7" } });
+      return fetcher(input, init);
+    }) as typeof fetch;
+    const waits: number[] = [];
+    const r = await refresh({
+      token: "t",
+      file: "KEY",
+      page: "1:2",
+      fetcher: flaky,
+      publish: async () => {},
+      sleep: async (ms) => void waits.push(ms),
+      store: { get: async () => null, put: async () => {} },
+    });
+    expect(r).toEqual({ status: "rendered", count: 2 });
+    expect(waits).toEqual([7000]);
+    expect(tier1(calls).filter((c) => c.includes("/images/"))).toHaveLength(1);
+  });
+
+  it("keeps the old pack after three 429s and says so", async () => {
     const { fetcher } = mock("v3", 429);
     let saved: unknown = "untouched";
+    const waits: number[] = [];
     const r = await refresh({
       token: "t",
       file: "KEY",
       page: "1:2",
       fetcher,
       publish: async () => {},
+      sleep: async (ms) => void waits.push(ms),
       store: {
         get: async () => ({ rendered_version: "v2" }),
         put: async (s) => {
@@ -192,6 +235,43 @@ describe("frame refresh against a mocked Figma", () => {
       },
     });
     expect(r).toEqual({ status: "stale", error: "figma rate limit" });
+    expect(waits).toHaveLength(2);
     expect(saved).toBe("untouched");
+  });
+});
+
+describe("frame pack from Slack", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("counts only the bot's and the designers' uploads, and skips huge ones before downloading", async () => {
+    process.env.SLACK_BOT_TOKEN = "xoxb-test";
+    const png = (user: string, name: string, w = 1531, h = 12000) => ({
+      id: `F${name}`,
+      user,
+      name,
+      created: 1,
+      mimetype: "image/png",
+      original_w: w,
+      original_h: h,
+      url_private_download: `https://files.slack.com/${name}`,
+    });
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("auth.test")) return Response.json({ ok: true, user_id: "UBOT" });
+      return Response.json({
+        ok: true,
+        messages: [
+          {
+            files: [
+              png("UBOT", "Handoff.png"),
+              png("UDESIGN", "iPhone.png", 393, 9000),
+              png("URANDOM", "Fake.png"),
+              png("UBOT", "Huge.png", 10000, 10000),
+            ],
+          },
+        ],
+      });
+    });
+    const files = await slackPack("C1", "1.0", ["UDESIGN"]);
+    expect(files.map((f) => f.name)).toEqual(["Handoff.png", "iPhone.png"]);
   });
 });

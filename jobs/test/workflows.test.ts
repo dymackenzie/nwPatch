@@ -84,6 +84,30 @@ describe("workflow secrets", () => {
     expect(untrustedJobsWithSecrets(withAll).bad[0]?.secrets).toEqual(["(all secrets)"]);
   });
 
+  it("uses no dependency cache anywhere secrets or untrusted code run", () => {
+    const caching = (wf: Workflow) =>
+      Object.entries(wf.jobs).flatMap(([name, job]) => {
+        const steps =
+          (job.steps as { uses?: string; with?: Record<string, unknown> }[] | undefined) ?? [];
+        return steps.some(
+          (st) => st.uses?.startsWith("actions/cache") || (st.with && "cache" in st.with),
+        )
+          ? [name]
+          : [];
+      });
+    for (const { file, wf } of workflows) {
+      const risky =
+        secretsIn(wf).names.length > 0 || untrustedJobsWithSecrets(wf).untrusted.length > 0;
+      if (risky) expect(caching(wf), file).toEqual([]);
+    }
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const poisoned = structuredClone(ticket);
+    (poisoned.jobs.publish as { steps: { uses?: string }[] }).steps.push({
+      uses: "actions/cache@v4",
+    });
+    expect(caching(poisoned)).toEqual(["publish"]);
+  });
+
   it("never triggers on pull_request_target, and the job workflows only on dispatch or schedule", () => {
     for (const { file, wf } of workflows) {
       const on = Object.keys(typeof wf.on === "string" ? { [wf.on]: null } : (wf.on as object));
