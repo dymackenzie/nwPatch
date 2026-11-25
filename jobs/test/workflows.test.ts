@@ -1,0 +1,99 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+
+const DIR = join(import.meta.dirname, "../../.github/workflows");
+
+// A job that runs the agent or the target's code may reference these secrets and no others.
+// Empty on purpose: every secret a job references is loaded into its runner when the job starts,
+// and a step with sudo can read it from memory, whichever step it was meant for.
+const ALLOWED: string[] = [];
+
+// The agent step, the gate (it runs the target's lint and tests), or Claude Code itself.
+const RUNS_UNTRUSTED = [
+  /fix\.ts\s+(agent|gate)\b/,
+  /@anthropic-ai\/claude-code/,
+  /\bclaude\s+-p\b/,
+];
+
+type Workflow = { on?: unknown; env?: unknown; jobs: Record<string, Record<string, unknown>> };
+
+function secretsIn(value: unknown) {
+  const text = JSON.stringify(value ?? {});
+  const names = [...text.matchAll(/secrets\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/g)].map(
+    (m) => m[1] as string,
+  );
+  const wholesale = /secrets\s*\[|toJSON\(\s*secrets\s*\)|"secrets"\s*:\s*"inherit"/.test(text);
+  return { names, wholesale };
+}
+
+function untrustedJobsWithSecrets(wf: Workflow) {
+  const bad: { job: string; secrets: string[] }[] = [];
+  const untrusted: string[] = [];
+  for (const [name, job] of Object.entries(wf.jobs)) {
+    if (!RUNS_UNTRUSTED.some((re) => re.test(JSON.stringify(job)))) continue;
+    untrusted.push(name);
+    // Workflow-level env reaches every job, so it counts here too.
+    const found = [secretsIn(job), secretsIn(wf.env)];
+    const names = found.flatMap((f) => f.names).filter((n) => !ALLOWED.includes(n));
+    if (names.length || found.some((f) => f.wholesale))
+      bad.push({ job: name, secrets: names.length ? names : ["(all secrets)"] });
+  }
+  return { bad, untrusted };
+}
+
+// A GitHub expression, built up so the strings don't look like JS templates to the linter.
+const expr = (x: string) => ["$", "{{ ", x, " }}"].join("");
+
+const workflows = readdirSync(DIR)
+  .filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"))
+  .map((f) => ({ file: f, wf: parse(readFileSync(join(DIR, f), "utf8")) as Workflow }));
+
+describe("workflow secrets", () => {
+  it("keeps every secret out of jobs that run the agent or target code", () => {
+    const all = workflows.flatMap(({ file, wf }) => {
+      const r = untrustedJobsWithSecrets(wf);
+      return [{ file, ...r }];
+    });
+    // The check has to find the fix job, or it's checking nothing.
+    expect(all.flatMap((x) => x.untrusted.map((j) => `${x.file}:${j}`))).toContain(
+      "ticket.yml:fix",
+    );
+    expect(
+      all.flatMap((x) => x.bad.map((b) => `${x.file}:${b.job} uses ${b.secrets.join(", ")}`)),
+    ).toEqual([]);
+  });
+
+  it("catches a secret slipped into the fix job, its env, or the workflow's env", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const withStepSecret = structuredClone(ticket);
+    (withStepSecret.jobs.fix?.steps as { env?: Record<string, string> }[])[0] = {
+      env: { X: expr("secrets.SLACK_BOT_TOKEN") },
+    };
+    expect(untrustedJobsWithSecrets(withStepSecret).bad).toEqual([
+      { job: "fix", secrets: ["SLACK_BOT_TOKEN"] },
+    ]);
+    const withTopEnv = {
+      ...structuredClone(ticket),
+      env: { KEY: expr("secrets.ANTHROPIC_API_KEY") },
+    };
+    expect(untrustedJobsWithSecrets(withTopEnv).bad.map((b) => b.job)).toContain("fix");
+    const withAll = structuredClone(ticket);
+    (withAll.jobs.fix as Record<string, unknown>).env = { ALL: expr("toJSON(secrets)") };
+    expect(untrustedJobsWithSecrets(withAll).bad[0]?.secrets).toEqual(["(all secrets)"]);
+  });
+
+  it("never triggers on pull_request_target, and the job workflows only on dispatch or schedule", () => {
+    for (const { file, wf } of workflows) {
+      const on = Object.keys(typeof wf.on === "string" ? { [wf.on]: null } : (wf.on as object));
+      expect(on, file).not.toContain("pull_request_target");
+      if (file !== "ci.yml") {
+        expect(
+          on.every((e) => ["repository_dispatch", "workflow_dispatch", "schedule"].includes(e)),
+          file,
+        ).toBe(true);
+      }
+    }
+  });
+});

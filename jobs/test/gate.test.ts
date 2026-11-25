@@ -7,7 +7,7 @@ import { agentEnv } from "../src/agent.ts";
 import { shotPairs } from "../src/fix.ts";
 import { changesSince, gate } from "../src/gate.ts";
 import { plain, prBody, prTitle } from "../src/publish.ts";
-import { startState } from "../src/report.ts";
+import { imageRefs, startState } from "../src/report.ts";
 
 const area = { paths: ["src/**", "public/**"], max_diff: { files: 3, lines: 20 } };
 
@@ -67,24 +67,30 @@ describe("job plumbing", () => {
   });
 
   it("gives the agent public build config and nothing secret", () => {
-    const env = agentEnv({
+    const base = {
       PATH: "/bin",
       HOME: "/home/x",
       SLACK_BOT_TOKEN: "xoxb-secret",
       HOTFIX_API_SECRET: "s",
       GH_TOKEN: "g",
       FIGMA_TOKEN: "f",
-      ANTHROPIC_API_KEY: "sk-ant",
+      ANTHROPIC_API_KEY: "sk-ant-real",
       FIREBASE_DEV_WEB_CONFIG: 'NEXT_PUBLIC_FIREBASE_PROJECT_ID="demo"\nOTHER=1',
-    });
-    expect(env).toEqual({
+    };
+    expect(agentEnv(base, "")).toEqual({
       PATH: "/bin",
       HOME: "/home/x",
-      ANTHROPIC_API_KEY: "sk-ant",
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
       NEXT_TELEMETRY_DISABLED: "1",
       NEXT_PUBLIC_FIREBASE_PROJECT_ID: "demo",
     });
+    // In Actions: the Worker proxy and the ticket's grant, never a real key.
+    const ci = agentEnv(
+      { ...base, ANTHROPIC_BASE_URL: "https://bot.test/anthropic" },
+      "g".repeat(48),
+    );
+    expect(ci.ANTHROPIC_API_KEY).toBe("g".repeat(48));
+    expect(ci.ANTHROPIC_BASE_URL).toBe("https://bot.test/anthropic");
   });
 
   it("writes PR titles and bodies without names, links or the GIF", () => {
@@ -105,6 +111,19 @@ describe("job plumbing", () => {
     );
     expect(body).toContain("ticket `k3f9qz`");
     expect(body).not.toContain("slack.com");
+  });
+
+  it("points a ticket (or the ticket it duplicates) at its Slack screenshots, not recording stills", () => {
+    const files = [
+      { name: "no.pdf" },
+      { path: "/r/0.png", url: "https://files.slack.com/a.png", name: "a.png" },
+      { path: "/r/1-still-1.png", name: "rec.mov (still)", url: "https://files.slack.com/rec.mov" },
+      { path: "/r/2.png", url: "https://files.slack.com/b.png", name: "b.png" },
+    ];
+    expect(imageRefs({ files }, [0, 1, 2, 9])).toEqual([
+      { name: "a.png", url: "https://files.slack.com/a.png" },
+      { name: "b.png", url: "https://files.slack.com/b.png" },
+    ]);
   });
 
   it("strips pings and links from the agent's text", () => {
