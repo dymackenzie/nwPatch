@@ -1,6 +1,7 @@
 name: frames
 
-# /hotfix frames refresh. Design checks refresh the pack themselves when the Figma file changed.
+# The only place that calls Figma's Tier 1 endpoints, under the Worker's lease. /hotfix frames refresh
+# forces a render; a design check's request only renders if the Figma file changed since the last one.
 on:
   repository_dispatch:
     types: [frames]
@@ -9,7 +10,10 @@ on:
       target:
         description: Target id
         required: true
-        default: nwhacks-2027
+      force:
+        description: Render even if the Figma file hasn't changed
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -24,6 +28,7 @@ jobs:
       contents: read
     env:
       TARGET: ${{ github.event.client_payload.target || inputs.target }}
+      FORCE: ${{ github.event.client_payload.force == true || inputs.force == true }}
       WORKER_URL: ${{ vars.WORKER_URL }}
     steps:
       - name: Check the id
@@ -35,11 +40,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
       - name: Refresh
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
           FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
-        run: node jobs/src/frames.ts refresh "$TARGET" --force
+        run: node jobs/src/frames.ts refresh "$TARGET" $([[ "$FORCE" == true ]] && echo --force)

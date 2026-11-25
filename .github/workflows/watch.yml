@@ -2,13 +2,14 @@ name: watch
 
 # Webhooks from the GitHub App drive this (preview comments, merges, deploys). The cron is only a
 # backstop: scheduled runs can start late, and switch off after 60 days without repo activity.
+# Every run checks all of a target's open PRs, so runs share one queue and a dropped one loses nothing.
 on:
   repository_dispatch:
     types: [watch]
   workflow_dispatch:
     inputs:
-      ticket_id:
-        description: Ticket id, or "all"
+      target:
+        description: Target id, or "all"
         required: false
         default: all
   schedule:
@@ -17,21 +18,23 @@ on:
 permissions: {}
 
 concurrency:
-  group: watch-${{ github.event.client_payload.ticket_id || inputs.ticket_id || 'all' }}
+  group: watch
   cancel-in-progress: false
 
 jobs:
   watch:
+    # Before setup there's no Worker to ask, so the cron doesn't fail every 10 minutes.
+    if: vars.WORKER_URL != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read
     env:
-      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id || 'all' }}
+      TARGET: ${{ github.event.client_payload.target || inputs.target || 'all' }}
       WORKER_URL: ${{ vars.WORKER_URL }}
     steps:
       - name: Check the id
-        run: '[[ "$TICKET_ID" == all || "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]]'
+        run: '[[ "$TARGET" == all || "$TARGET" =~ ^[a-z0-9-]+$ ]]'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -39,9 +42,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
+      - name: Target repos
+        id: repos
+        run: |
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+      # Only the target repos, and only what watching needs: no contents access.
       - name: App token
         id: app
         if: vars.HOTFIX_APP_CLIENT_ID != ''
@@ -50,12 +56,15 @@ jobs:
           client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
           private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          permission-contents: write
+          repositories: ${{ steps.repos.outputs.names }}
           permission-pull-requests: write
           permission-actions: read
+      # Browsers install inside the step, only when a screenshot is due.
       - name: Watch
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
           GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
-        run: node jobs/src/watch.ts "$TICKET_ID"
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          node jobs/src/watch.ts "$TARGET"
