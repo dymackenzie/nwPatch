@@ -1,0 +1,50 @@
+import type { Target } from "@nwplus/hotfix-targets";
+import { createApp, type Deps } from "./app.ts";
+import { daily } from "./digest.ts";
+import { dispatcher } from "./github.ts";
+import { slackClient } from "./slack.ts";
+import { D1Store } from "./store.ts";
+import targets from "./targets.gen.json";
+
+// Everything Workers-specific lives in this file, so the app can move to @hono/node-server later.
+type Env = {
+  DB: D1Database;
+  BOT_REPO: string;
+  SLACK_SIGNING_SECRET: string;
+  SLACK_BOT_TOKEN: string;
+  HOTFIX_API_SECRET: string;
+  GITHUB_WEBHOOK_SECRET: string;
+  GITHUB_DISPATCH_TOKEN?: string;
+  GITHUB_APP_ID?: string;
+  GITHUB_APP_PRIVATE_KEY?: string;
+};
+
+function deps(env: Env, ctx: ExecutionContext): Deps {
+  const store = new D1Store(env.DB);
+  return {
+    store,
+    slack: slackClient(env.SLACK_BOT_TOKEN),
+    dispatch: dispatcher(env, store),
+    targets: targets as Target[],
+    secrets: {
+      slackSigning: env.SLACK_SIGNING_SECRET,
+      api: env.HOTFIX_API_SECRET,
+      githubWebhook: env.GITHUB_WEBHOOK_SECRET,
+    },
+    defer: (p) =>
+      ctx.waitUntil(
+        p.catch((e: unknown) =>
+          console.error("deferred:", e instanceof Error ? e.message : "error"),
+        ),
+      ),
+  };
+}
+
+export default {
+  fetch(req: Request, env: Env, ctx: ExecutionContext) {
+    return createApp(deps(env, ctx)).fetch(req);
+  },
+  scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(daily(deps(env, ctx)));
+  },
+} satisfies ExportedHandler<Env>;

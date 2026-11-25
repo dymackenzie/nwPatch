@@ -1,0 +1,23 @@
+name = "hotfix-bot"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "pnpm --filter @nwplus/hotfix-targets json"
+
+[vars]
+BOT_REPO = "nwplus/hotfix-bot"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hotfix-bot"
+database_id = "REPLACE_AFTER_wrangler_d1_create"
+migrations_dir = "migrations"
+
+# One daily trigger: the digest and the Figma token reminder. 17:00 UTC is 9am in Vancouver.
+# If the account's 5 cron triggers are taken, drop this and run the digest from Actions (docs/runbook.md).
+[triggers]
+crons = ["0 17 * * *"]
+
+# Secrets (wrangler secret put): SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN, HOTFIX_API_SECRET,
+# GITHUB_WEBHOOK_SECRET, and GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY (or GITHUB_DISPATCH_TOKEN).

@@ -1,0 +1,28 @@
+{
+  "name": "@nwplus/hotfix-worker",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The bot's front door: a Cloudflare Worker that takes Slack and GitHub webhooks, keeps ticket state in D1 and dispatches jobs.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply hotfix-bot --local",
+    "db:migrate": "wrangler d1 migrations apply hotfix-bot --remote",
+    "pretest": "pnpm --filter @nwplus/hotfix-targets json",
+    "pretypecheck": "pnpm --filter @nwplus/hotfix-targets json",
+    "typecheck": "tsgo --noEmit -p tsconfig.json",
+    "test": "vitest run && vitest run --config vitest.node.config.ts"
+  },
+  "dependencies": {
+    "@nwplus/hotfix-targets": "workspace:*",
+    "hono": "4.13.16"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.6.1",
+    "@cloudflare/workers-types": "5.20261109.1",
+    "@types/node": "^24.0.0",
+    "vitest": "5.1.1",
+    "wrangler": "4.159.0"
+  }
+}
