@@ -1,8 +1,8 @@
 # hotfix-bot
 
-This started with HackCamp's QA thread, which got 165 replies from 25 people in a week, and the first 38 of those held 36 separate things to fix, so most of the work was reading the thread, finding the right section and working out what screen size someone meant before anyone could even start on a fix. The bot does that part. It reads the QA thread under the staging link (and the hotfix channel after launch), splits each reply into tickets, finds the matching frame in the Figma handoff itself, and for anything that's actually broken it opens a draft PR and posts the before and after screenshots in the hotfix channel so a reviewer can tell at a glance if it's right.
+This started with HackCamp's QA thread, which got 165 replies from 25 people in a week, and the first 38 of those held 36 separate things to fix, so most of the work was reading the thread, finding the right section and working out what screen size someone meant before anyone could even start on a fix. The bot does that part. It reads the QA thread under the staging link (and the hotfix channel after launch), splits each reply into tickets, finds the matching frame in the Figma handoff itself, and for anything that's actually broken it writes the fix on a branch and posts the before and after screenshots in the hotfix channel so a reviewer can tell at a glance if it's right.
 
-It only opens draft PRs. A person still reviews and merges every one, and design calls (a sticky navbar, more animation, a hover hint) go to the leads in a daily digest instead of becoming code.
+A lead reads the diff and opens the PR (or, once external-templates gates its preview workflow, the bot opens it as a draft), a person still reviews and merges every one, and design calls (a sticky navbar, more animation, a hover hint) go to the leads in a daily digest instead of becoming code.
 
 ## Reporting
 

@@ -4,8 +4,9 @@ A new site or a new season is a new file in `targets/`, not new code. Copy `targ
 
 ## The fields
 
-- `id`, `name`: `hackcamp-2027`, `HackCamp 2027`. The name shows in Slack and the commit author ("HackCamp hotfix bot").
-- `repo`, `branches`: the repo and its staging and prod branches. Several targets can share a repo (external-templates holds every yearly site on its own branches).
+- `id`, `name`: `hackcamp-2027`, `HackCamp 2027`. The name shows in Slack.
+- `repo`, `branches`: the repo and its staging and prod branches. Several targets can share a repo (external-templates holds every yearly site on its own branches). These end up in URLs and git refs, so the schema only takes plain characters.
+- `pr_gate`: `none` (the bot pushes `hotfix/*` and a lead opens the PR after reading the diff) or `environment` (the bot opens draft PRs, once the repo's PR workflows wait for a lead's approval as in `docs/target-repo-changes.md`). Start at `none`.
 - `runner`: `actions-public` is the only one built. A private repo needs `actions-private` or a self-hosted runner first, so its code never reaches public logs.
 - `phase`: `prelaunch` (PRs into staging), `live` (PRs into prod, then a sync PR back into staging), `frozen` (archived; the bot replies and does nothing).
 - `slack.channels`: the hotfix channel first; its top-level posts become reports and ticket posts go there. A channel can belong to one target only. QA threads are registered at runtime with the Track QA thread shortcut and can live anywhere.
@@ -19,15 +20,15 @@ Each `areas` entry is a path scope with its own rules. A site repo has one; a mo
 - `notes`: repo facts the agent should know that the repo's own CLAUDE.md doesn't say.
 - `risk`: `auto` starts jobs by itself, `ask` waits for a lead, `never` only replies. Anything touching auth, schemas or hacker data starts at `never` or `ask`.
 - `kinds`: which ticket kinds the area takes. Kinds it doesn't list go to the leads as opinions.
-- `urls`, `preview`, `deployed_screenshots`, `verify`, `deploy_workflow`: where it's deployed, how to find a PR's preview (`firebase-pr-comment`), which deployed screenshots to take, how to verify (`screenshots`), and which workflow file deploys the base branch (the watcher waits for it before saying it's live).
-- `build`: install, build and output folder for local repro, the checks the gate runs, and the name of the secret with the build's public env.
-- `max_diff`: the gate's file and line limits.
+- `urls`, `preview`, `deployed_screenshots`, `verify`, `deploy_workflow`: where it's deployed (https only), how to find a PR's preview (`adapter: firebase-pr-comment` and the Hosting `site` its channel URLs live on; only the deploy bot's own comments count), which deployed screenshots to take, how to verify (`screenshots`), and which workflow file deploys the base branch (the watcher waits for it before saying it's live).
+- `build`: install, build and output folder for local repro, the checks the gate runs, and `env`, the name of the repo variable (not a secret) holding the build's public env as `KEY=value` lines.
+- `max_diff`: the gate's file and line limits. `binary_paths` and `binary_max_kb`: the binary files a fix may add or change (none by default). Symlinks, submodules, mode changes and dot paths are always refused.
 - `content`: where CMS content lives, which repo files hold fallback copy, and who owns it (tagged on content tickets).
-- `design`: the frame pack's pinned thread, label overrides, and the Figma file and FINAL FOR DEV page for automatic refreshes.
+- `design`: the frame pack's pinned thread, label overrides, `uploaders` (designers whose PNGs count, besides the bot), and the Figma file and FINAL FOR DEV page for automatic refreshes.
 
 ## Then
 
 1. Add the target's hotfix channel to the Slack app (invite the bot) and its leads.
-2. Install the GitHub App on the repo if it's a new one, and add the repo's preview cleanup workflow (setup step 8).
-3. Deploy the Worker (`pnpm --filter @nwplus/hotfix-worker deploy`), since it bundles the targets at build time.
+2. Install the GitHub App on the repo if it's a new one, and send the repo the changes in `docs/target-repo-changes.md` (adjusted for its workflows).
+3. Commit the file and deploy the Worker (`pnpm --filter @nwplus/hotfix-worker run deploy`), since it bundles the targets when it deploys.
 4. Post the season's QA thread and run Track QA thread on it.
