@@ -2,54 +2,62 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Area, Target } from "@nwplus/hotfix-targets";
-import { baseBranch } from "@nwplus/hotfix-targets/helpers";
+import type { Area } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { changesSince, type GateResult, gate } from "./gate.ts";
-import { api, github, need, post, react, type Ticket } from "./lib.ts";
+import { slackText } from "@nwplus/hotfix-targets/shared";
+import { z } from "zod";
+import type { Inputs } from "./fix.ts";
+import { type GateResult, gate, inspect, mergeBase } from "./gate.ts";
+import { api, apiText, github, need, post, react, type Ticket } from "./lib.ts";
 
-// What the fix job sends over. It comes from the VM the agent ran on, so it's untrusted input.
-type Result = {
-  patch: string;
-  summary: string;
-  agent_ok: boolean;
-  agent_error: string | null;
-  cost: number;
-  gate_ok: boolean;
-  gate_reasons: string[];
-};
+// What the fix job hands over through the Worker. It comes from the VM the agent ran on, so it's
+// untrusted: validated here, gated again below, and its text filtered before it goes anywhere.
+const resultSchema = z.object({
+  patch: z.string().max(256 * 1024),
+  summary: z.string().max(1500),
+  agent_ok: z.boolean(),
+  agent_error: z.string().max(300).nullable(),
+  gate_ok: z.boolean(),
+  gate_reasons: z.array(z.string().max(300)).max(30),
+});
+type Result = z.infer<typeof resultSchema>;
 
-// No pings, no links smuggled in from the agent's text.
-export const plain = (s: string) =>
+// For GitHub: no links (www., protocol-relative or full), no @mentions, no fence breaks, no em dashes.
+export const prText = (s: string) =>
   s
-    .replace(/<[!@#][^>]*>/g, "")
-    .replace(/@(channel|here|everyone)\b/g, "$1")
-    .replace(/https?:\/\/\S+/g, "(link removed)")
-    .replace(/@(?=[A-Za-z0-9])/g, "@\u200b")
+    .replace(/—/g, "-")
+    .replace(/(?:https?:)?\/\/\S+|\bwww\.\S+/gi, "(link removed)")
+    .replace(/@(?=[A-Za-z0-9])/g, "@​")
+    .replace(/`{3,}/g, "'''")
     .slice(0, 1500);
 
 export function prTitle(section: string | null, summary: string) {
-  const first = summary.split(/[;.]/)[0]?.trim() ?? summary;
+  const first =
+    prText(summary)
+      .split(/[;.\n]/)[0]
+      ?.trim() ?? "";
   const short = first.length > 60 ? `${first.slice(0, 57).trimEnd()}...` : first;
-  return `fix(${(section ?? "site").split(", ")[0]}): ${short.charAt(0).toLowerCase()}${short.slice(1)}`;
+  const scope = (section ?? "site").split(", ")[0]?.replace(/[^a-z0-9-]/g, "") || "site";
+  return `fix(${scope}): ${short.charAt(0).toLowerCase()}${short.slice(1)}`;
 }
 
 // The repo's own template, minus its GIF line. No reporter names, Slack links or screenshots.
+// The summary is the agent's text, so it goes in a fence and in by function, where $& means nothing.
 export function prBody(
   template: string | null,
   summary: string,
   ticket: Pick<Ticket, "id">,
   g: Pick<GateResult, "files" | "lines">,
 ) {
-  const description = `${summary}\n\nFrom QA ticket \`${ticket.id}\`. Before and after screenshots are in the ticket's Slack thread.`;
-  const other = `Opened as a draft by the hotfix bot. Gate: ${g.files} files, ${g.lines} lines, checks passed.`;
+  const description = `\`\`\`text\n${prText(summary)}\n\`\`\`\n\nFrom QA ticket \`${ticket.id}\`. Before and after screenshots are in the ticket's Slack thread.`;
+  const other = `Opened as a draft by the hotfix bot. Gate: ${g.files} files, ${g.lines} lines. Lint and tests ran in the bot's sandbox; see this PR's CI.`;
   if (!template) return `## Description\n${description}\n\n## Other considerations\n${other}\n`;
   return template
     .split("\n")
     .filter((l) => !/gif/i.test(l) && !/giphy\.com/.test(l))
     .join("\n")
-    .replace(/(## Description\n(?:<!--.*-->\n)?)/, `$1${description}\n`)
-    .replace(/(## Other considerations\n(?:<!--.*-->\n)?)/, `$1${other}\n`)
+    .replace(/(## Description\n(?:<!--.*-->\n)?)/, (m) => `${m}${description}\n`)
+    .replace(/(## Other considerations\n(?:<!--.*-->\n)?)/, (m) => `${m}${other}\n`)
     .trim();
 }
 
@@ -64,64 +72,59 @@ function template(checkout: string) {
   return null;
 }
 
-const botName = (t: Target) => `${t.name.replace(/\s*\d{4}$/, "")} hotfix bot`;
+// Commits go out as the App's bot user (or, on the PAT fallback, the PAT's owner), never as a
+// made-up address that some stranger's GitHub account might own.
+export async function identity() {
+  const slug = process.env.HOTFIX_APP_SLUG;
+  if (slug) {
+    const login = `${slug}[bot]`;
+    const u = await github<{ id: number }>(`/users/${encodeURIComponent(login)}`);
+    return { name: login, email: `${u.id}+${login}@users.noreply.github.com` };
+  }
+  const me = await github<{ id: number; login: string }>("/user");
+  return { name: me.login, email: `${me.id}+${me.login}@users.noreply.github.com` };
+}
 
 export const splitMessageId = (id: string) => {
   const i = id.indexOf("-");
   return [id.slice(0, i), id.slice(i + 1)] as const;
 };
 
-// Runs on a fresh VM: applies the patch, gates it again with trusted code, then pushes and posts.
-// It never runs the patched code, so its tokens never meet anything the agent touched.
-async function publish(ticketId: string, checkout: string, result: Result) {
+// Runs on a fresh VM: applies the patch, gates it again with trusted code, then pushes. It never
+// runs the patched code, so its tokens never meet anything the agent touched.
+export async function publish(ticketId: string, checkout: string) {
   const t = await api<Ticket>(`/tickets/${ticketId}`);
-  if (!t) return;
+  if (!t?.inputs) return;
+  const inputs = JSON.parse(t.inputs) as Inputs;
   const target = getTarget(t.target);
   const area = target.areas.find((a) => a.id === t.area) ?? (target.areas[0] as Area);
-  const base = baseBranch(target);
-  const followup = !!t.pr_number;
+  const followup = inputs.mode === "followup";
   const thread = t.channel && t.thread_ts ? { channel: t.channel, ts: t.thread_ts } : null;
-  const say = (text: string, blocks?: unknown[]) =>
-    thread ? post(thread.channel, thread.ts, text, blocks) : null;
+  const say = (text: string) => (thread ? post(thread.channel, thread.ts, text) : null);
 
   // A lead may have claimed or closed it while the agent ran.
   if (t.state !== "running")
     return void (await say(`Not publishing: the ticket is ${t.state} now.`));
   if (!t.branch) throw new Error("ticket has no branch");
-  const summary = plain(result.summary ?? "");
 
+  // The Worker posts a failure with a Retry button. A follow-up goes back to its open PR instead.
   const fail = async (why: string) => {
     await api(`/tickets/${t.id}`, {
       method: "PATCH",
-      body: { state: followup ? "pr_open" : "failed", error: why.slice(0, 500) },
+      body: { state: followup ? "pr_open" : "failed", error: why.slice(0, 300) },
     });
-    const text = `No ${followup ? "new commit" : "PR"}: ${why}.${summary ? `\n${summary}` : ""}`;
-    await say(
-      text,
-      followup
-        ? undefined
-        : [
-            { type: "section", text: { type: "mrkdwn", text } },
-            {
-              type: "actions",
-              elements: [
-                {
-                  type: "button",
-                  text: { type: "plain_text", text: "Retry" },
-                  action_id: "retry",
-                  value: t.id,
-                },
-              ],
-            },
-          ],
-    );
+    if (followup) await say(`No new commit: ${slackText(why)}.`);
   };
-  if (!result.agent_ok)
-    return fail(`the agent stopped (${plain(result.agent_error ?? "unknown")})`);
-  if (!result.gate_ok)
-    return fail(plain((result.gate_reasons ?? []).join("; ") || "the gate failed"));
 
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: checkout, stdio: "pipe" });
+  const raw = await apiText(`/tickets/${t.id}/result`);
+  const parsed = resultSchema.safeParse(JSON.parse(raw ?? "null"));
+  if (!parsed.success) return fail("the fix job didn't hand back a result");
+  const result: Result = parsed.data;
+  if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
+  if (!result.gate_ok) return fail(result.gate_reasons.join("; ") || "the gate failed");
+
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: checkout, stdio: "pipe", encoding: "utf8" });
   const patchFile = join(mkdtempSync(join(tmpdir(), "patch-")), "change.patch");
   writeFileSync(patchFile, result.patch);
   try {
@@ -129,79 +132,96 @@ async function publish(ticketId: string, checkout: string, result: Result) {
   } catch {
     return fail("the patch didn't apply");
   }
-  const again = gate(changesSince(checkout, `origin/${base}`), area);
+  const { changes, patch } = inspect(checkout, mergeBase(checkout, `origin/${inputs.base}`));
+  const again = gate(changes, area, { patch, forbidden: new Set(inputs.hashes ?? []) });
   if (!again.ok) return fail(again.reasons.join("; "));
 
+  const who = await identity();
   git("checkout", "-B", t.branch);
-  const email = process.env.BOT_EMAIL || "hotfix-bot@users.noreply.github.com";
   git(
     "-c",
-    `user.name=${botName(target)}`,
+    `user.name=${who.name}`,
     "-c",
-    `user.email=${email}`,
+    `user.email=${who.email}`,
     "commit",
     "-m",
     prTitle(t.section, t.summary),
   );
   // The token goes in the URL for this push only; the checkout never stored credentials.
-  git(
-    "push",
-    `https://x-access-token:${need("GH_TOKEN")}@github.com/${target.repo}.git`,
-    `HEAD:refs/heads/${t.branch}`,
-  );
-
-  let prUrl = t.pr_url;
-  if (!followup) {
-    const owner = target.repo.split("/")[0];
-    const existing = await github<{ number: number; html_url: string }[]>(
-      `/repos/${target.repo}/pulls?head=${owner}:${t.branch}&state=open`,
+  const remote = `https://x-access-token:${need("GH_TOKEN")}@github.com/${target.repo}.git`;
+  if (followup) {
+    git("push", remote, `HEAD:refs/heads/${t.branch}`);
+  } else {
+    // A retry after a half-finished publish may find the branch already there: replace it, but
+    // only if it's still what we saw (a lease), so a person's commits on it are never lost.
+    const seen = git("ls-remote", remote, `refs/heads/${t.branch}`).split("\t")[0]?.trim() ?? "";
+    git(
+      "push",
+      `--force-with-lease=refs/heads/${t.branch}:${seen}`,
+      remote,
+      `HEAD:refs/heads/${t.branch}`,
     );
-    const pr =
-      existing[0] ??
-      (await github<{ number: number; html_url: string }>(`/repos/${target.repo}/pulls`, {
-        method: "POST",
-        body: {
-          title: prTitle(t.section, t.summary),
-          head: t.branch,
-          base,
-          draft: true,
-          body: prBody(template(checkout), summary, t, again),
-        },
-      }));
-    prUrl = pr.html_url;
-    await api(`/tickets/${t.id}`, {
-      method: "PATCH",
+  }
+
+  const summary = slackText(prText(result.summary)) || "Fixed.";
+  const owner = target.repo.split("/")[0];
+  const existing = await github<{ number: number; html_url: string }[]>(
+    `/repos/${target.repo}/pulls?head=${owner}:${encodeURIComponent(t.branch)}&state=open`,
+  );
+  let pr = existing[0] ?? null;
+  // pr_gate none: the target's PR workflows would run this code with deploy secrets before anyone
+  // read it, so a lead opens the PR after reading the diff. environment: those workflows wait for
+  // a lead's approval, so the bot can open the draft itself.
+  if (!pr && !followup && target.pr_gate === "environment") {
+    pr = await github<{ number: number; html_url: string }>(`/repos/${target.repo}/pulls`, {
+      method: "POST",
       body: {
-        state: "pr_open",
-        pr_number: pr.number,
-        pr_url: pr.html_url,
-        pr_opened_at: new Date().toISOString(),
-        error: null,
+        title: prTitle(t.section, t.summary),
+        head: t.branch,
+        base: inputs.base,
+        draft: true,
+        body: prBody(template(checkout), result.summary, t, again),
       },
     });
-  } else {
-    await api(`/tickets/${t.id}`, { method: "PATCH", body: { state: "pr_open" } });
   }
-  await say(`${summary || "Fixed."}\n<${prUrl}|Draft PR>${followup ? " (new commit)" : ""}`);
+  const patchBody: Record<string, unknown> = { state: "pr_open", error: null };
+  if (pr && !t.pr_number)
+    Object.assign(patchBody, {
+      pr_number: pr.number,
+      pr_url: pr.html_url,
+      pr_opened_at: new Date().toISOString(),
+    });
+  await api(`/tickets/${t.id}`, { method: "PATCH", body: patchBody });
+
+  if (pr) {
+    const gateNote =
+      target.pr_gate === "environment" && !followup
+        ? " The preview waits for a lead to approve the deploy:"
+        : "";
+    await say(
+      `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${gateNote}${gateNote ? ` <${pr.html_url}/checks|checks>` : ""}`,
+    );
+  } else {
+    const compare = `https://github.com/${target.repo}/compare/${inputs.base}...${t.branch}`;
+    await say(
+      `${summary}\nThe fix is on its branch. A lead reads <${compare}|the diff> and opens the PR from there; the bot picks it up when they do.`,
+    );
+  }
   const [channel, ts] = splitMessageId(t.message_id);
   if (channel && ts) await react(channel, ts, "hammer_and_wrench");
 }
 
 if (import.meta.main) {
   const [ticketId, checkout] = process.argv.slice(2);
-  if (!ticketId || !checkout)
-    throw new Error("usage: publish.ts <ticket> <checkout>  (RESULT in the env)");
-  const raw = process.env.RESULT;
-  const result: Result = raw
-    ? JSON.parse(Buffer.from(raw, "base64").toString("utf8"))
-    : {
-        patch: "",
-        summary: "",
-        agent_ok: false,
-        agent_error: "the fix job crashed",
-        cost: 0,
-        gate_ok: false,
-        gate_reasons: [],
-      };
-  await publish(ticketId, checkout, result);
+  if (!ticketId || !checkout) throw new Error("usage: publish.ts <ticket> <checkout>");
+  try {
+    await publish(ticketId, checkout);
+  } catch (e) {
+    // Anything unexpected still leaves the ticket where a Retry can reach it.
+    await api(`/tickets/${ticketId}`, {
+      method: "PATCH",
+      body: { state: "failed", error: "publishing failed" },
+    }).catch(() => null);
+    throw e;
+  }
 }
