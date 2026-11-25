@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { baseBranch } from "@nwplus/hotfix-targets/helpers";
@@ -19,10 +20,7 @@ import { type Report, triage } from "./triage.ts";
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    clone: {
-      type: "string",
-      default: "/tmp/hotfix-bot-runs/external-templates",
-    },
+    clone: { type: "string" },
     base: { type: "string" },
     frames: { type: "string" },
     max: { type: "string", default: "1" },
@@ -51,9 +49,39 @@ const input = readJson<LocalTicket>(resolve(ticketPath));
 const target = getTarget(input.target ?? "nwhacks-2027");
 const area = target.areas[0];
 if (!area) throw new Error("target has no areas");
-const clone = resolve(opt.clone as string);
+const clone = resolve(
+  opt.clone ??
+    join(
+      process.env.HOTFIX_SCRATCH ?? join(tmpdir(), "hotfix-bot-runs"),
+      target.repo.split("/")[1] ?? "target",
+    ),
+);
 const base = opt.base ?? baseBranch(target);
 if (resolve(clone).startsWith(ROOT)) throw new Error("the clone must live outside the bot repo");
+// The harness runs checkout -f and clean -fd, so it only touches a clone it made itself. The
+// marker sits inside .git, where clean never looks.
+const MARKER = join(clone, ".git", "hotfix-bot-scratch");
+if (!existsSync(clone)) {
+  execFileSync(
+    "git",
+    [
+      "clone",
+      "--quiet",
+      "--branch",
+      baseBranch(target),
+      "--depth",
+      "50",
+      `https://github.com/${target.repo}`,
+      clone,
+    ],
+    { stdio: "inherit" },
+  );
+  writeFileSync(MARKER, "made by pnpm local\n");
+} else if (!existsSync(MARKER)) {
+  throw new Error(
+    `${clone} wasn't made by pnpm local, so it won't reset it. Pass a new --clone path and it'll make one.`,
+  );
+}
 
 const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
 const run = join(ROOT, "screenshots", `${stamp}-${slug(basename(ticketPath, ".json"), 24)}`);
