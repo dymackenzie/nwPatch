@@ -23,33 +23,7 @@ export const slug = (s: string, max = 32) =>
     .slice(0, max)
     .replace(/-+$/, "") || "x";
 
-export type Ticket = {
-  id: string;
-  message_id: string;
-  target: string;
-  area: string | null;
-  kind: string;
-  state: string;
-  section: string | null;
-  device: string | null;
-  browser: string | null;
-  viewport: string | null;
-  summary: string;
-  item: string;
-  force: number;
-  needs_art: number;
-  channel: string | null;
-  thread_ts: string | null;
-  post_ts: string | null;
-  branch: string | null;
-  pr_number: number | null;
-  pr_url: string | null;
-  pr_opened_at: string | null;
-  preview_url: string | null;
-  preview_warned: number;
-  also: string;
-  created_at: string;
-};
+export type { Ticket } from "@nwplus/hotfix-targets/shared";
 
 export async function api<T = unknown>(
   path: string,
@@ -65,7 +39,16 @@ export async function api<T = unknown>(
   });
   if (res.status === 404) return null as T;
   if (!res.ok) throw new Error(`api ${init.method ?? "GET"} ${path.split("?")[0]}: ${res.status}`);
-  return (res.status === 204 ? null : await res.json()) as T;
+  return (res.status === 204 || res.status === 202 ? null : await res.json()) as T;
+}
+
+export async function apiText(path: string) {
+  const res = await fetch(`${need("WORKER_URL")}/api${path}`, {
+    headers: { authorization: `Bearer ${need("HOTFIX_API_SECRET")}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`api GET ${path}: ${res.status}`);
+  return res.text();
 }
 
 export async function slack<T = Record<string, unknown>>(
@@ -95,7 +78,7 @@ export async function slackDownload(url: string) {
 export async function slackUpload(
   channel: string,
   thread: string,
-  files: { path: string; title: string }[],
+  files: { path: string; title: string; name?: string }[],
   comment?: string,
 ) {
   const ids: { id: string; title: string }[] = [];
@@ -103,19 +86,20 @@ export async function slackUpload(
     const data = readFileSync(f.path);
     const { upload_url, file_id } = await slack<{ upload_url: string; file_id: string }>(
       "files.getUploadURLExternal",
-      { filename: f.path.split("/").pop(), length: String(data.length) },
+      { filename: f.name ?? f.path.split("/").pop(), length: String(data.length) },
     );
     const res = await fetch(upload_url, { method: "POST", body: data });
     if (!res.ok) throw new Error(`slack upload: ${res.status}`);
     ids.push({ id: file_id, title: f.title });
   }
-  if (!ids.length) return;
+  if (!ids.length) return ids;
   await slack("files.completeUploadExternal", {
     files: ids,
     channel_id: channel,
     thread_ts: thread,
     initial_comment: comment,
   });
+  return ids;
 }
 
 export async function github<T = unknown>(

@@ -3,18 +3,20 @@ import { github } from "./lib.ts";
 
 // Adapters are keyed by the target file's `preview`, `verify` and `runner` fields; v1 has one of each.
 export const previews: Record<
-  Area["preview"],
-  (repo: string, pr: number) => Promise<string | null>
+  Area["preview"]["adapter"],
+  (repo: string, pr: number, site: string) => Promise<string | null>
 > = {
-  // FirebaseExtended/action-hosting-deploy comments the channel URL on the PR.
-  "firebase-pr-comment": async (repo, pr) => {
-    const comments = await github<{ body: string }[]>(
+  // FirebaseExtended/action-hosting-deploy comments the channel URL on the PR. Only its own
+  // comments count, and only a URL on the area's Hosting site for this PR.
+  "firebase-pr-comment": async (repo, pr, site) => {
+    const comments = await github<{ body: string; user: { login: string } }[]>(
       `/repos/${repo}/issues/${pr}/comments?per_page=100`,
     );
-    const re = new RegExp(`https://[a-z0-9-]+--pr${pr}-[a-z0-9-]+\\.web\\.app`);
+    const exact = new RegExp(`^https://${site}--pr${pr}-[a-z0-9-]+\\.web\\.app/?$`);
     for (const c of comments.reverse()) {
-      const m = c.body.match(re);
-      if (m) return m[0];
+      if (c.user.login !== "github-actions[bot]") continue;
+      const url = (c.body.match(/https:\/\/[^\s)<>\]"']+/g) ?? []).find((u) => exact.test(u));
+      if (url) return url.replace(/\/$/, "");
     }
     return null;
   },

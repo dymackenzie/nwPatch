@@ -1,11 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { getTarget } from "@nwplus/hotfix-targets/load";
 import { api, slack, slackDownload, writeJson } from "./lib.ts";
 import type { Report } from "./triage.ts";
 
-type SlackFile = {
+export type SlackFile = {
   id: string;
   name?: string;
   mimetype?: string;
@@ -13,7 +12,10 @@ type SlackFile = {
   original_h?: number;
   size?: number;
   url_private_download?: string;
-};
+  thumb_video?: string;
+  thumb_video_w?: number;
+  thumb_video_h?: number;
+} & Record<string, unknown>;
 type SlackMsg = { ts: string; user?: string; bot_id?: string; text?: string; files?: SlackFile[] };
 export type Loaded = Report & {
   message_id: string;
@@ -22,10 +24,15 @@ export type Loaded = Report & {
   thread_ts: string | null;
   user: string;
   target: string;
+  // The needs_info ticket this message answers, if it does.
+  ticket: string | null;
 };
 
 const MAX_IMAGES = 6;
-const MAX_BYTES = 20 * 1024 * 1024;
+// Anthropic's limits for one image.
+const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_SIDE = 8000;
+const THUMBS = [1024, 960, 800, 720, 480, 360];
 
 // People often edit within two minutes, so triage waits until the message is that old.
 async function settle(ts: string, ms = 120_000) {
@@ -52,23 +59,44 @@ async function fetchThread(channel: string, parent: string) {
   return out;
 }
 
-// Screen recordings become a few stills, since the model reads images, not video.
-function videoFrames(path: string, dir: string, prefix: string) {
-  execFileSync("ffmpeg", [
-    "-loglevel",
-    "error",
-    "-i",
-    path,
-    "-vf",
-    "fps=1/2,scale='min(1280,iw)':-2",
-    "-frames:v",
-    "4",
-    join(dir, `${prefix}-%d.png`),
-  ]);
-  return readdirSync(dir)
-    .filter((f) => f.startsWith(`${prefix}-`))
-    .map((f) => join(dir, f));
+// What to download for one attachment: the original if the model can take it, else the largest
+// thumbnail that fits, and a recording's own still (no video decoding in a job that holds secrets).
+export function pickSource(f: SlackFile): { url: string; still: boolean } | null {
+  if (f.mimetype?.startsWith("video/"))
+    return typeof f.thumb_video === "string" ? { url: f.thumb_video, still: true } : null;
+  if (!f.mimetype || !/^image\/(png|jpe?g|gif|webp)$/.test(f.mimetype)) return null;
+  const fits =
+    (f.size ?? 0) <= MAX_BYTES &&
+    (f.original_w ?? 0) <= MAX_SIDE &&
+    (f.original_h ?? 0) <= MAX_SIDE;
+  if (fits && f.url_private_download) return { url: f.url_private_download, still: false };
+  for (const n of THUMBS) {
+    const url = f[`thumb_${n}`];
+    if (typeof url === "string") return { url, still: false };
+  }
+  return null;
 }
+
+// The bytes have to be an image the model reads, whatever the file claimed to be.
+export function imageKind(b: Buffer) {
+  if (b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpg";
+  if (
+    b
+      .subarray(0, 6)
+      .toString("latin1")
+      .match(/^GIF8[79]a$/)
+  )
+    return "gif";
+  if (
+    b.subarray(0, 4).toString("latin1") === "RIFF" &&
+    b.subarray(8, 12).toString("latin1") === "WEBP"
+  )
+    return "webp";
+  return null;
+}
+
+const unreadable = (e: unknown) => /not_in_channel|channel_not_found|missing_scope/.test(String(e));
 
 export async function loadMessage(
   messageId: string,
@@ -81,27 +109,33 @@ export async function loadMessage(
     thread_ts: string | null;
     user: string;
     target: string;
+    ticket: string | null;
   } | null>(`/messages/${encodeURIComponent(messageId)}`);
   if (!row) return null;
   if (opts.wait !== false) await settle(row.ts);
   const target = getTarget(row.target);
 
-  // Re-read it: the stored copy is from before any edit.
+  // Re-read it: the stored copy is from before any edit. A channel the bot left can't be read.
   let msg: SlackMsg | undefined;
   let before: SlackMsg[] = [];
-  if (row.thread_ts) {
-    const thread = await fetchThread(row.channel, row.thread_ts);
-    const i = thread.findIndex((m) => m.ts === row.ts);
-    msg = thread[i];
-    before = thread.slice(Math.max(0, i - 10), Math.max(0, i));
-  } else {
-    const r = await slack<{ messages: SlackMsg[] }>("conversations.history", {
-      channel: row.channel,
-      latest: row.ts,
-      inclusive: true,
-      limit: 1,
-    });
-    msg = r.messages.find((m) => m.ts === row.ts);
+  try {
+    if (row.thread_ts) {
+      const thread = await fetchThread(row.channel, row.thread_ts);
+      const i = thread.findIndex((m) => m.ts === row.ts);
+      msg = thread[i];
+      before = thread.slice(Math.max(0, i - 10), Math.max(0, i));
+    } else {
+      const r = await slack<{ messages: SlackMsg[] }>("conversations.history", {
+        channel: row.channel,
+        latest: row.ts,
+        inclusive: true,
+        limit: 1,
+      });
+      msg = r.messages.find((m) => m.ts === row.ts);
+    }
+  } catch (e) {
+    if (unreadable(e)) return null;
+    throw e;
   }
   if (!msg) return null;
 
@@ -117,31 +151,36 @@ export async function loadMessage(
   mkdirSync(join(dir, "images"), { recursive: true });
   const files: Report["files"] = [];
   for (const [i, f] of (msg.files ?? []).entries()) {
-    const url = f.url_private_download;
-    if (!url || (f.size ?? 0) > MAX_BYTES || files.length >= MAX_IMAGES) {
-      files.push({ name: f.name, mimetype: f.mimetype });
+    const source = files.filter((x) => x.url).length < MAX_IMAGES ? pickSource(f) : null;
+    const name = source?.still ? `${f.name ?? "recording"} (still)` : f.name;
+    // Size for viewport inference always comes from the original, never the thumbnail.
+    const size = { w: f.original_w ?? null, h: f.original_h ?? null };
+    if (!source) {
+      files.push({ name, mimetype: f.mimetype, ...size });
       continue;
     }
-    if (f.mimetype?.startsWith("image/") && /png|jpe?g|gif|webp/.test(f.mimetype)) {
-      const path = join(dir, "images", `${i}${extname(f.name ?? "") || ".png"}`);
-      const download = opts.download !== false;
-      if (download) writeFileSync(path, await slackDownload(url));
-      files.push({
-        path: download ? path : undefined,
-        url,
-        name: f.name,
-        mimetype: f.mimetype,
-        w: f.original_w ?? null,
-        h: f.original_h ?? null,
-      });
-    } else if (f.mimetype?.startsWith("video/") && opts.download !== false) {
-      const path = join(dir, "images", `${i}${extname(f.name ?? "") || ".mp4"}`);
-      writeFileSync(path, await slackDownload(url));
-      for (const still of videoFrames(path, join(dir, "images"), `${i}-still`))
-        files.push({ path: still, name: `${f.name} (still)`, mimetype: "image/png" });
-    } else {
-      files.push({ name: f.name, mimetype: f.mimetype });
+    if (opts.download === false) {
+      files.push({ url: source.url, name, mimetype: f.mimetype, ...size });
+      continue;
     }
+    const data = await slackDownload(source.url);
+    const kind = imageKind(data);
+    if (!kind) {
+      files.push({
+        name: `${name ?? "file"} (not an image the bot can read)`,
+        mimetype: f.mimetype,
+      });
+      continue;
+    }
+    const path = join(dir, "images", `${i}.${kind}`);
+    writeFileSync(path, data);
+    files.push({
+      path,
+      url: source.url,
+      name,
+      mimetype: `image/${kind === "jpg" ? "jpeg" : kind}`,
+      ...(source.still ? {} : size),
+    });
   }
 
   const loaded: Loaded = {
@@ -152,6 +191,7 @@ export async function loadMessage(
     thread_ts: row.thread_ts,
     user: row.user,
     target: row.target,
+    ticket: row.ticket ?? null,
     text: msg.text ?? "",
     author: who(row.user),
     is_lead: target.slack.leads.includes(row.user),
@@ -178,6 +218,6 @@ if (import.meta.main) {
   console.log(
     r
       ? `loaded ${r.files.length} attachments, ${r.context.length} messages of context`
-      : "message is gone",
+      : "message is gone, or the bot can't read its channel",
   );
 }
