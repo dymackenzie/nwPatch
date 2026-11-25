@@ -107,7 +107,7 @@ Post a message in the hotfix channel, pin it, and put its ts in `frame_pack.slac
 1. Top-level `permissions: contents: read` in all three workflows.
 2. A `hotfix-preview` environment with the leads as reviewers, which gates the preview and Lighthouse jobs for `hotfix/*` PRs only.
 3. A workflow that deletes a PR's preview channels when it closes.
-4. Branch protection on `nwhacks2027_dev` and `nwhacks2027_main` (an org admin turns this on).
+4. Branch protection (an org admin turns this on): a PR with one approval and no force pushes on `nwhacks2027_main`; no force pushes or deletion on `nwhacks2027_dev`.
 
 Until it lands, `pr_gate: none` keeps a person between the agent's code and those workflows: the bot pushes the branch and a lead opens the PR after reading the diff. Once it lands, set `pr_gate: environment`, commit and redeploy, and the bot opens draft PRs itself.
 

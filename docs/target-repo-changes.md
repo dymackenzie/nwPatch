@@ -147,7 +147,7 @@ jobs:
 
 ## 4. `.github/workflows/firebase_deploy.yaml`
 
-It runs on pushes to the site branches only (never a PR's code), so it needs no gate, just a read-only token. Add this under `on:`, leaving the rest as it is:
+It runs on pushes to the site branches only (never a PR's code), so it needs no gate, just a read-only token. Add this as its own top-level key, after the whole `on:` block and before `jobs:` (not indented inside `on:`), leaving the rest as it is:
 
 ```yaml
 permissions:
@@ -189,4 +189,7 @@ This job runs no PR code (it never checks the PR out), so it doesn't need the ga
 
 ## 6. Branch protection
 
-On both `nwhacks2027_dev` and `nwhacks2027_main`: require a pull request before merging, with at least one approval, and block force pushes. A push to `nwhacks2027_main` deploys prod. The bot only ever pushes `hotfix/*` branches, so this doesn't get in its way.
+- `nwhacks2027_main`: require a pull request before merging, with one approval, and block force pushes. A push there deploys prod.
+- `nwhacks2027_dev`: block force pushes and deletion. Whether to require approvals there is the team's call; their own PRs into dev land many times a day, and the bot doesn't need it, since section 2 already keeps its code from running before a lead looks.
+
+The bot only ever pushes `hotfix/*` branches, so neither rule gets in its way.
