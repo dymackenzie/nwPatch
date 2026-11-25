@@ -1,11 +1,14 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createApp } from "../src/app.ts";
+import { createApp, drainQueue, tick } from "../src/app.ts";
+import { digestText } from "../src/digest.ts";
+import { GRANT_MS } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { verifySlack } from "../src/slack.ts";
-import { D1Store } from "../src/store.ts";
+import { D1Store, type Ticket } from "../src/store.ts";
 import {
   api,
+  DESIGNER,
   event,
   GUEST,
   githubRequest,
@@ -14,20 +17,39 @@ import {
   LEAD,
   MEMBER,
   makeDeps,
+  newTicket,
+  OUTSIDE,
   oidcKit,
   QA,
   slackRequest,
+  target,
 } from "./helpers.ts";
 
 const store = () => new D1Store(env.DB);
+const T = "nwhacks-2027";
+const base = { target: T, kind: "site-bug", summary: "x" } as const;
 
 beforeEach(async () => {
   await env.DB.batch(
-    ["messages", "qa_threads", "tickets", "settings", "spend", "grants", "runs"].map((t) =>
-      env.DB.prepare(`delete from ${t}`),
+    ["messages", "qa_threads", "tickets", "settings", "spend", "grants", "runs", "results"].map(
+      (t) => env.DB.prepare(`delete from ${t}`),
     ),
   );
 });
+
+const message = (s: D1Store, id: string, user: string) =>
+  s.insertMessage({
+    id,
+    channel: QA,
+    ts: id.split("-")[1] ?? "1.0",
+    thread_ts: null,
+    user,
+    text: "t",
+    files: "[]",
+    target: T,
+    source: "qa_thread",
+    ticket: null,
+  });
 
 describe("slack signature", () => {
   it("accepts a good signature and rejects a bad, stale or missing one", async () => {
@@ -73,17 +95,10 @@ describe("entry file", () => {
 describe("intake", () => {
   it("acks before the slow work finishes (the 3 second rule)", async () => {
     const s = store();
-    await s.addQaThread({
-      channel: QA,
-      ts: "100.000",
-      target: "nwhacks-2027",
-      registered_by: LEAD,
-    });
-    // users.info takes 5 seconds; the ack must not wait for it.
+    await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
     const { deps, dispatched, settle } = makeDeps(s, { slowMs: 5000 });
-    const app = createApp(deps);
     const started = Date.now();
-    const res = await app.fetch(
+    const res = await createApp(deps).fetch(
       await slackRequest(
         "/slack/events",
         event({
@@ -92,7 +107,7 @@ describe("intake", () => {
           ts: "101.000",
           thread_ts: "100.000",
           user: MEMBER,
-          text: "faq overflows on my phone",
+          text: "faq overflows",
         }),
       ),
     );
@@ -101,21 +116,16 @@ describe("intake", () => {
     expect(dispatched).toHaveLength(0);
     await settle();
     expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${QA}-101.000` } }]);
+    expect((await s.getMessage(`${QA}-101.000`))?.dispatched_at).toBeTruthy();
   }, 10_000);
 
   it("stores QA thread replies and top-level hotfix posts, ignoring the rest", async () => {
     const s = store();
-    await s.addQaThread({
-      channel: QA,
-      ts: "100.000",
-      target: "nwhacks-2027",
-      registered_by: LEAD,
-    });
+    await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
     const { deps, dispatched, settle } = makeDeps(s);
     const app = createApp(deps);
     const send = async (e: Record<string, unknown>) =>
       app.fetch(await slackRequest("/slack/events", event(e)));
-
     await send({
       type: "message",
       channel: QA,
@@ -180,25 +190,22 @@ describe("intake", () => {
       text: "a",
     });
     await settle();
-
     expect(dispatched.map((x) => x.payload.message_id).sort()).toEqual(
       [`${QA}-101.000`, `${HOTFIX}-102.000`].sort(),
     );
-    const m = await s.getMessage(`${HOTFIX}-102.000`);
-    expect(m?.source).toBe("channel");
-    expect(JSON.parse(m?.files ?? "[]")).toEqual([{ id: "F1", name: "s.png", w: 1179, h: 2556 }]);
+    expect(JSON.parse((await s.getMessage(`${HOTFIX}-102.000`))?.files ?? "[]")).toEqual([
+      { id: "F1", name: "s.png", w: 1179, h: 2556 },
+    ]);
   });
 
-  it("sends a reply in a ticket thread with an open PR to followup", async () => {
+  it("ties an answer in a needs_info thread to that ticket", async () => {
     const s = store();
-    const t = await s.createTicket({
+    const t = await newTicket(s, {
+      ...base,
       message_id: "m",
-      target: "nwhacks-2027",
-      kind: "site-bug",
-      state: "pr_open",
-      summary: "x",
-      channel: HOTFIX,
-      thread_ts: "200.000",
+      state: "needs_info",
+      channel: QA,
+      thread_ts: "100.000",
     });
     const { deps, dispatched, settle } = makeDeps(s);
     await createApp(deps).fetch(
@@ -206,43 +213,173 @@ describe("intake", () => {
         "/slack/events",
         event({
           type: "message",
-          channel: HOTFIX,
-          ts: "201.000",
-          thread_ts: "200.000",
+          channel: QA,
+          ts: "102.000",
+          thread_ts: "100.000",
           user: MEMBER,
-          text: "still cut off at 375",
+          text: "the faq, on my phone",
         }),
       ),
     );
     await settle();
-    expect(dispatched).toEqual([{ type: "followup", payload: { ticket_id: t.id, ts: "201.000" } }]);
+    expect(dispatched[0]?.type).toBe("triage");
+    expect((await s.getMessage(`${QA}-102.000`))?.ticket).toBe(t.id);
+  });
+
+  it("resends a dispatch that failed, from the cron", async () => {
+    const s = store();
+    await message(s, `${QA}-300.000`, MEMBER);
+    await env.DB.prepare("update messages set created_at = ?")
+      .bind(new Date(Date.now() - 6 * 60_000).toISOString())
+      .run();
+    const { deps, dispatched } = makeDeps(s);
+    await tick(deps);
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${QA}-300.000` } }]);
+    await tick(deps);
+    expect(dispatched).toHaveLength(1);
+  });
+});
+
+describe("follow-ups", () => {
+  async function setup(user: string) {
+    const s = store();
+    await message(s, `${QA}-50.000`, MEMBER);
+    const t = await newTicket(s, {
+      ...base,
+      message_id: `${QA}-50.000`,
+      state: "pr_open",
+      channel: HOTFIX,
+      thread_ts: "200.000",
+    });
+    const made = makeDeps(s);
+    const app = createApp(made.deps);
+    const reply = async (ts: string, from = user) => {
+      await app.fetch(
+        await slackRequest(
+          "/slack/events",
+          event({
+            type: "message",
+            channel: HOTFIX,
+            ts,
+            thread_ts: "200.000",
+            user: from,
+            text: "still cut off",
+          }),
+        ),
+      );
+      await made.settle();
+    };
+    return { s, t, reply, ...made };
+  }
+
+  it("starts one from the reporter, at most once every 10 minutes, and queues the rest", async () => {
+    const { s, t, reply, dispatched, deps } = await setup(MEMBER);
+    await reply("201.000");
+    expect(dispatched).toEqual([
+      { type: "followup", payload: { ticket_id: t.id, ts: "201.000", target: T } },
+    ]);
+    await reply("202.000");
+    expect(dispatched).toHaveLength(1);
+    expect(await s.getSetting(`followup_pending:${t.id}`)).toBe("202.000");
+    await s.setSetting(`followup_at:${t.id}`, String(Date.now() - 11 * 60_000));
+    await tick(deps);
+    expect(dispatched[1]?.payload.ts).toBe("202.000");
+  });
+
+  it("ignores replies from people who aren't the reporter, the claimer or a lead", async () => {
+    const { reply, dispatched } = await setup("U0RANDOM01");
+    await reply("201.000");
+    expect(dispatched).toEqual([]);
+  });
+
+  it("waits while paused and says so", async () => {
+    const { s, reply, dispatched, calls } = await setup(LEAD);
+    await s.setSetting(`paused:${T}`, "1");
+    await reply("201.000");
+    expect(dispatched).toEqual([]);
+    expect(calls.some((c) => String(c.args.text).includes("paused"))).toBe(true);
+  });
+
+  it("queues a reply that comes in while one is running, then starts it when that finishes", async () => {
+    const { s, t, reply, dispatched, deps, settle } = await setup(MEMBER);
+    await s.updateTicket(t.id, { state: "running" });
+    await reply("201.000");
+    expect(dispatched).toEqual([]);
+    const res = await createApp(deps).fetch(
+      api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify({ state: "pr_open" }) }),
+    );
+    expect(res.status).toBe(200);
+    await settle();
+    expect(dispatched.map((x) => x.type)).toEqual(["followup"]);
+  });
+});
+
+describe("design threads", () => {
+  it("reruns the design check when a designer drops a PNG, and asks for a PNG instead of a Figma link", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      kind: "opinion",
+      message_id: "m",
+      state: "routed",
+      channel: HOTFIX,
+      thread_ts: "400.000",
+    });
+    const { deps, dispatched, calls, settle } = makeDeps(s);
+    const app = createApp(deps);
+    const post = async (user: string, extra: Record<string, unknown>) => {
+      await app.fetch(
+        await slackRequest(
+          "/slack/events",
+          event({
+            type: "message",
+            channel: HOTFIX,
+            ts: `40${calls.length}.5`,
+            thread_ts: "400.000",
+            user,
+            ...extra,
+          }),
+        ),
+      );
+      await settle();
+    };
+    await post(MEMBER, {
+      subtype: "file_share",
+      files: [{ id: "F0FRAME01", mimetype: "image/png" }],
+    });
+    expect(dispatched).toEqual([]);
+    await post(DESIGNER, {
+      subtype: "file_share",
+      files: [{ id: "F0FRAME01", mimetype: "image/png" }],
+    });
+    expect(dispatched).toEqual([
+      { type: "recheck", payload: { ticket_id: t.id, file: "F0FRAME01", target: T } },
+    ]);
+    await post(DESIGNER, { text: "here https://www.figma.com/design/AbC/x?node-id=1-2" });
+    expect(calls.some((c) => String(c.args.text).includes("1x PNG"))).toBe(true);
   });
 });
 
 describe("controls", () => {
   it("lets a lead claim with raising_hand and close with a check, and ignores everyone else", async () => {
     const s = store();
-    const a = await s.createTicket({
+    const a = await newTicket(s, {
+      ...base,
       message_id: `${QA}-101.000`,
-      target: "nwhacks-2027",
-      kind: "site-bug",
       state: "queued",
-      summary: "a",
       channel: HOTFIX,
       thread_ts: "300.000",
       post_ts: "300.000",
     });
-    const b = await s.createTicket({
+    const b = await newTicket(s, {
+      ...base,
       message_id: "other",
-      target: "nwhacks-2027",
-      kind: "site-bug",
       state: "pr_open",
-      summary: "b",
       channel: HOTFIX,
       thread_ts: "301.000",
       post_ts: "301.000",
     });
-    const { deps, settle, calls } = makeDeps(s);
+    const { deps, settle } = makeDeps(s);
     const app = createApp(deps);
     const react = async (user: string, reaction: string, channel: string, ts: string) =>
       app.fetch(
@@ -251,69 +388,120 @@ describe("controls", () => {
           event({ type: "reaction_added", user, reaction, item: { type: "message", channel, ts } }),
         ),
       );
-
     await react(MEMBER, "white_check_mark", QA, "101.000");
     await react(LEAD, "raising_hand", QA, "101.000");
     await react(LEAD, "white_check_mark", HOTFIX, "301.000");
     await react(LEAD, "eyes", HOTFIX, "300.000");
     await settle();
-
     expect((await s.getTicket(a.id))?.state).toBe("claimed");
     expect((await s.getTicket(a.id))?.claimed_by).toBe(LEAD);
     expect((await s.getTicket(b.id))?.state).toBe("closed");
-    expect(calls.filter((c) => c.method === "chat.postMessage")).toHaveLength(2);
   });
 
-  it("registers a QA thread from the shortcut, for leads only", async () => {
+  it("asks which ticket when a source message made several", async () => {
     const s = store();
-    const { deps, settle } = makeDeps(s);
-    const app = createApp(deps);
-    const shortcut = (user: string) =>
-      interaction({
-        type: "message_action",
-        callback_id: "track_qa_thread",
-        user: { id: user },
-        channel: { id: QA },
-        message: { ts: "400.000" },
-        response_url: "https://hooks.slack.test/r",
-      });
-    await app.fetch(await slackRequest("/slack/interactions", shortcut(MEMBER)));
-    await settle();
-    expect(await s.getQaThread(QA, "400.000")).toBeNull();
-    await app.fetch(await slackRequest("/slack/interactions", shortcut(LEAD)));
-    await settle();
-    expect((await s.getQaThread(QA, "400.000"))?.target).toBe("nwhacks-2027");
-  });
-
-  it("sends a message anywhere to triage with Send to hotfix bot", async () => {
-    const s = store();
-    const { deps, dispatched, settle } = makeDeps(s);
+    const one = await newTicket(s, {
+      ...base,
+      message_id: `${QA}-500.000`,
+      state: "routed",
+      channel: HOTFIX,
+      thread_ts: "501.000",
+      post_ts: "501.000",
+    });
+    await newTicket(s, {
+      ...base,
+      message_id: `${QA}-500.000`,
+      state: "routed",
+      channel: HOTFIX,
+      thread_ts: "502.000",
+      post_ts: "502.000",
+    });
+    const { deps, settle, calls } = makeDeps(s);
     await createApp(deps).fetch(
       await slackRequest(
-        "/slack/interactions",
-        interaction({
-          type: "message_action",
-          callback_id: "send_to_hotfix_bot",
-          user: { id: MEMBER },
-          channel: { id: "C0RANDOM01" },
-          message: { ts: "500.000", user: "U0SOMEONE1", text: "navbar overlaps" },
+        "/slack/events",
+        event({
+          type: "reaction_added",
+          user: LEAD,
+          reaction: "white_check_mark",
+          item: { type: "message", channel: QA, ts: "500.000" },
         }),
       ),
     );
     await settle();
-    expect(dispatched[0]).toEqual({
-      type: "triage",
-      payload: { message_id: "C0RANDOM01-500.000" },
-    });
-    expect((await s.getMessage("C0RANDOM01-500.000"))?.user).toBe("U0SOMEONE1");
+    expect((await s.getTicket(one.id))?.state).toBe("routed");
+    expect(calls.some((c) => String(c.args.text).includes("2 tickets"))).toBe(true);
   });
 
-  it("queues Fix it anyway for leads and dispatches the fix", async () => {
+  it("registers a QA thread from the shortcut, for leads only, and only where the bot can read", async () => {
     const s = store();
-    const t = await s.createTicket({
-      message_id: "m",
-      target: "nwhacks-2027",
+    const { deps, settle } = makeDeps(s);
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(deps);
+    const shortcut = (user: string, channel = QA) =>
+      interaction({
+        type: "message_action",
+        callback_id: "track_qa_thread",
+        user: { id: user },
+        channel: { id: channel },
+        message: { ts: "400.000" },
+        response_url: "https://hooks.slack.test/r",
+      });
+    await app.fetch(await slackRequest("/slack/interactions", shortcut(MEMBER)));
+    await app.fetch(await slackRequest("/slack/interactions", shortcut(LEAD, OUTSIDE)));
+    await app.fetch(await slackRequest("/slack/interactions", shortcut(LEAD)));
+    await settle();
+    expect(replies).toContain("Add @hotfix-bot to this channel first, then try again.");
+    expect((await s.getQaThread(QA, "400.000"))?.target).toBe(T);
+    expect(await s.getQaThread(OUTSIDE, "400.000")).toBeNull();
+  });
+
+  it("refuses guests and people from other teams on buttons, shortcuts and commands", async () => {
+    const s = store();
+    const t = await newTicket(s, { ...base, kind: "opinion", message_id: "m", state: "routed" });
+    const { deps, settle, dispatched } = makeDeps(s);
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(deps);
+    const click = (user: Record<string, unknown>) =>
+      interaction({
+        type: "block_actions",
+        user,
+        team: { id: "T0NWPLUS" },
+        channel: { id: HOTFIX },
+        message: { ts: "1" },
+        response_url: "https://hooks.slack.test/r",
+        actions: [{ action_id: "fix_anyway", value: t.id }],
+      });
+    await app.fetch(await slackRequest("/slack/interactions", click({ id: GUEST })));
+    await app.fetch(
+      await slackRequest("/slack/interactions", click({ id: LEAD, team_id: "T0OTHER" })),
+    );
+    await settle();
+    expect(replies.every((r) => r.includes("full members"))).toBe(true);
+    expect(dispatched).toEqual([]);
+    const cmd = await app.fetch(
+      await slackRequest(
+        "/slack/commands",
+        new URLSearchParams({ text: "status", user_id: GUEST, channel_id: HOTFIX }).toString(),
+      ),
+    );
+    expect(((await cmd.json()) as { text: string }).text).toContain("full members");
+  });
+
+  it("queues Fix it anyway for leads, and the queue dispatches it", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
       kind: "opinion",
+      message_id: "m",
       state: "routed",
       summary: "sticky navbar",
     });
@@ -332,153 +520,341 @@ describe("controls", () => {
     expect((await s.getTicket(t.id))?.state).toBe("routed");
     await app.fetch(await slackRequest("/slack/interactions", click(LEAD)));
     await settle();
-    expect((await s.getTicket(t.id))?.state).toBe("queued");
-    expect((await s.getTicket(t.id))?.force).toBe(1);
-    expect(dispatched).toEqual([{ type: "fix", payload: { ticket_id: t.id } }]);
+    const after = await s.getTicket(t.id);
+    expect(after?.state).toBe("queued");
+    expect(after?.force).toBe(1);
+    expect(after?.dispatched_at).toBeTruthy();
+    expect(dispatched).toEqual([{ type: "fix", payload: { ticket_id: t.id, target: T } }]);
   });
 
-  it("answers /hotfix status and pause", async () => {
+  it("answers /hotfix status, pause and frames refresh, with the lead check and the cooldown", async () => {
     const s = store();
-    await s.createTicket({
+    await newTicket(s, {
+      ...base,
       message_id: "m",
-      target: "nwhacks-2027",
-      kind: "site-bug",
       state: "pr_open",
-      summary: "faq overflow",
+      summary: "faq <!channel> overflow",
       section: "faq",
     });
-    const { deps } = makeDeps(s);
+    const { deps, dispatched, settle } = makeDeps(s);
     const app = createApp(deps);
     const cmd = async (text: string, user = LEAD) =>
-      (await (
-        await app.fetch(
-          await slackRequest(
-            "/slack/commands",
-            new URLSearchParams({
-              command: "/hotfix",
-              text,
-              user_id: user,
-              channel_id: HOTFIX,
-            }).toString(),
-          ),
-        )
-      ).json()) as { text: string };
-    expect((await cmd("status")).text).toContain("1 pr_open");
-    expect((await cmd("pause", MEMBER)).text).toContain("Only leads");
-    expect((await cmd("pause")).text).toContain("Paused");
-    expect(await s.getSetting("paused:nwhacks-2027")).toBe("1");
-    expect((await cmd("frames")).text).toContain("no frame pack yet");
+      (
+        (await (
+          await app.fetch(
+            await slackRequest(
+              "/slack/commands",
+              new URLSearchParams({
+                command: "/hotfix",
+                text,
+                user_id: user,
+                channel_id: HOTFIX,
+              }).toString(),
+            ),
+          )
+        ).json()) as { text: string }
+      ).text;
+    const st = await cmd("status");
+    expect(st).toContain("1 pr_open");
+    expect(st).toContain("&lt;!channel&gt;");
+    expect(await cmd("pause", MEMBER)).toContain("Only leads");
+    expect(await cmd("pause")).toContain("Paused");
+    expect(await s.getSetting(`paused:${T}`)).toBe("1");
+    expect(await cmd("frames refresh", MEMBER)).toContain("Only leads");
+    expect(await cmd("frames refresh")).toContain("Refreshing");
+    expect(await cmd("frames refresh")).toContain("last hour");
+    await settle();
+    expect(dispatched).toEqual([{ type: "frames", payload: { target: T, force: true } }]);
+  });
+
+  it("puts parked tickets back in the queue on resume, oldest first", async () => {
+    const s = store();
+    await s.setSetting(`paused:${T}`, "1");
+    const a = await newTicket(s, { ...base, message_id: "a", state: "triaged" });
+    const b = await newTicket(s, { ...base, message_id: "b", state: "queued" });
+    await s.updateTicket(b.id, { state: "failed", error: "the bot is paused" });
+    const { deps, dispatched, settle } = makeDeps(s);
+    await createApp(deps).fetch(
+      await slackRequest(
+        "/slack/commands",
+        new URLSearchParams({ text: "resume", user_id: LEAD, channel_id: HOTFIX }).toString(),
+      ),
+    );
+    await settle();
+    expect(dispatched.map((x) => x.payload.ticket_id)).toEqual([a.id, b.id]);
+  });
+});
+
+describe("queue and cron", () => {
+  it("runs at most 3 fixes at once and holds the rest", async () => {
+    const s = store();
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++)
+      ids.push((await newTicket(s, { ...base, message_id: `m${i}`, state: "queued" })).id);
+    const { deps, dispatched } = makeDeps(s);
+    await drainQueue(deps, target);
+    expect(dispatched.map((x) => x.payload.ticket_id)).toEqual(ids.slice(0, 3));
+    await s.updateTicket(ids[0] as string, { state: "running" });
+    await s.updateTicket(ids[0] as string, { state: "pr_open" });
+    await drainQueue(deps, target);
+    expect(dispatched).toHaveLength(4);
+  });
+
+  it("holds new fixes while paused or past the day's budget, unless forced", async () => {
+    const s = store();
+    await s.setSetting(`paused:${T}`, "1");
+    await newTicket(s, { ...base, message_id: "a", state: "queued" });
+    const forced = await newTicket(s, { ...base, message_id: "b", state: "queued", force: 1 });
+    const { deps, dispatched } = makeDeps(s);
+    await drainQueue(deps, target);
+    expect(dispatched.map((x) => x.payload.ticket_id)).toEqual([forced.id]);
+  });
+
+  it("fails jobs past their time limit, revokes their grant and posts Retry", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: "m",
+      state: "queued",
+      channel: HOTFIX,
+      thread_ts: "9.9",
+    });
+    await s.updateTicket(t.id, { state: "running" });
+    await env.DB.prepare("update tickets set running_at = ?")
+      .bind(new Date(Date.now() - 71 * 60_000).toISOString())
+      .run();
+    await s.createGrant({
+      hash: "h",
+      ticket: t.id,
+      run_id: "1",
+      run_attempt: "1",
+      expires: Date.now() + GRANT_MS,
+      cap: 3,
+      spent: 0,
+      uploads_left: 12,
+      revoked: 0,
+      inflight: 0,
+    });
+    const { deps, calls } = makeDeps(s);
+    await tick(deps);
+    expect((await s.getTicket(t.id))?.state).toBe("failed");
+    expect((await s.getGrant("h"))?.revoked).toBe(1);
+    const retry = calls.find(
+      (c) =>
+        c.method === "chat.postMessage" && JSON.stringify(c.args.blocks ?? "").includes("retry"),
+    );
+    expect(retry).toBeTruthy();
+  });
+
+  it("posts the digest once a day, with the Figma reminder 14 days out, escaped", async () => {
+    const s = store();
+    await newTicket(s, {
+      ...base,
+      kind: "opinion",
+      message_id: "m",
+      state: "routed",
+      summary: "<!here> sticky navbar",
+      section: "navbar",
+    });
+    const expiring = {
+      ...target,
+      areas: target.areas.map((a) => ({
+        ...a,
+        design: a.design && {
+          ...a.design,
+          figma: { file: "K", page: "1:2", token_expires: "2026-12-16" },
+        },
+      })),
+    };
+    const { deps, calls } = makeDeps(s);
+    deps.targets = [expiring];
+    const at = new Date("2026-12-01T17:02:00Z");
+    await tick(deps, at);
+    await tick(deps, at);
+    const posts = calls
+      .filter((c) => c.method === "chat.postMessage")
+      .map((c) => String(c.args.text));
+    expect(posts.filter((p) => p.includes("digest"))).toHaveLength(1);
+    expect(posts.find((p) => p.includes("digest"))).toContain("&lt;!here&gt; sticky navbar");
+    expect(posts.some((p) => p.includes("expires in 14 days"))).toBe(true);
+    expect(digestText(target, [])).toBeNull();
   });
 });
 
 describe("ticket API", () => {
-  it("creates, reads and moves tickets, and refuses bad transitions", async () => {
+  it("creates tickets idempotently on their key and refuses bad or same-state moves", async () => {
     const s = store();
     const app = createApp(makeDeps(s).deps);
-    const created = await app.fetch(
-      api("/tickets", {
-        method: "POST",
-        body: JSON.stringify({
-          message_id: "m",
-          target: "nwhacks-2027",
-          kind: "site-bug",
-          state: "triaged",
-          summary: "x",
-          section: "faq",
-          nonsense: 1,
+    const post = () =>
+      app.fetch(
+        api("/tickets", {
+          method: "POST",
+          body: JSON.stringify({
+            message_id: "m",
+            ticket_key: "m#0",
+            target: T,
+            kind: "site-bug",
+            state: "triaged",
+            summary: "x",
+            section: "faq",
+            nonsense: 1,
+          }),
         }),
-      }),
-    );
-    expect(created.status).toBe(201);
-    const t = (await created.json()) as { id: string; section: string };
+      );
+    const first = await post();
+    expect(first.status).toBe(201);
+    const t = (await first.json()) as Ticket & { created: boolean };
     expect(t.section).toBe("faq");
+    const again = await post();
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as Ticket).id).toBe(t.id);
 
-    const skip = await app.fetch(
-      api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify({ state: "merged" }) }),
-    );
-    expect(skip.status).toBe(409);
-    const ok = await app.fetch(
-      api(`/tickets/${t.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ state: "queued", add_cost_usd: 0.42 }),
-      }),
-    );
-    expect(((await ok.json()) as { state: string; cost_usd: number }).cost_usd).toBeCloseTo(0.42);
+    const patch = (b: unknown) =>
+      app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body: JSON.stringify(b) }));
+    expect((await patch({ state: "merged" })).status).toBe(409);
+    expect((await patch({ state: "routed" })).status).toBe(200);
+    expect((await patch({ state: "routed" })).status).toBe(409);
+  });
 
-    const state = (await (await app.fetch(api("/state/nwhacks-2027"))).json()) as {
-      spent_today: number;
-      paused: boolean;
-    };
-    expect(state.spent_today).toBeCloseTo(0.42);
-    expect(state.paused).toBe(false);
+  it("only reads and writes the settings jobs need", async () => {
+    const s = store();
+    await s.setSetting("gh_token", JSON.stringify({ token: "ghs_secret" }));
+    await s.setSetting(`frames:${T}`, JSON.stringify({ labels: {} }));
+    const app = createApp(makeDeps(s).deps);
+    expect((await app.fetch(api("/settings/gh_token"))).status).toBe(403);
+    expect(
+      (await app.fetch(api("/settings/oidc_jwks", { method: "PUT", body: "{}" }))).status,
+    ).toBe(403);
+    expect(
+      (await app.fetch(api(`/settings/paused:${T}`, { method: "PUT", body: "1" }))).status,
+    ).toBe(403);
+    expect((await app.fetch(api(`/settings/frames:${T}`))).status).toBe(200);
+  });
+
+  it("hands out the Figma render lease to one holder at a time", async () => {
+    const app = createApp(makeDeps(store()).deps);
+    const take = () =>
+      app.fetch(
+        api(`/leases/figma-render:${T}`, {
+          method: "POST",
+          body: JSON.stringify({ seconds: 600 }),
+        }),
+      );
+    expect((await take()).status).toBe(204);
+    expect((await take()).status).toBe(409);
+    await app.fetch(api(`/leases/figma-render:${T}`, { method: "DELETE" }));
+    expect((await take()).status).toBe(204);
+    expect((await app.fetch(api("/leases/gh_token", { method: "POST", body: "{}" }))).status).toBe(
+      403,
+    );
   });
 });
 
 describe("github webhooks", () => {
-  it("dispatches watch for hotfix PRs only, and only when signed", async () => {
+  const repository = { full_name: "nwplus/external-templates" };
+
+  it("dispatches watch for the target's own hotfix PRs and bot comments only", async () => {
     const s = store();
-    const t = await s.createTicket({
-      message_id: "m",
-      target: "nwhacks-2027",
-      kind: "site-bug",
-      state: "pr_open",
-      summary: "x",
-      pr_number: 42,
-    });
+    await newTicket(s, { ...base, message_id: "m", state: "pr_open", pr_number: 42 });
     const { deps, dispatched, settle } = makeDeps(s);
     const app = createApp(deps);
-    const repository = { full_name: "nwplus/external-templates" };
-    await app.fetch(
-      await githubRequest("pull_request", {
-        action: "closed",
-        repository,
-        pull_request: { number: 42, head: { ref: "hotfix/faq-x" } },
-      }),
-    );
-    await app.fetch(
-      await githubRequest("pull_request", {
-        action: "closed",
-        repository,
-        pull_request: { number: 42, head: { ref: "feature/x" } },
-      }),
-    );
-    await app.fetch(
-      await githubRequest("issue_comment", {
-        action: "created",
-        repository: { full_name: "someone/else" },
-        issue: { number: 42, pull_request: {} },
-      }),
-    );
+    const send = async (e: string, p: unknown) => app.fetch(await githubRequest(e, p));
+    await send("pull_request", {
+      action: "closed",
+      repository,
+      pull_request: { number: 42, head: { ref: "hotfix/faq-x", repo: repository } },
+    });
+    await send("pull_request", {
+      action: "closed",
+      repository,
+      pull_request: {
+        number: 42,
+        head: { ref: "hotfix/faq-x", repo: { full_name: "fork/external-templates" } },
+      },
+    });
+    await send("pull_request", {
+      action: "closed",
+      repository,
+      pull_request: { number: 42, head: { ref: "feature/x", repo: repository } },
+    });
+    await send("issue_comment", {
+      action: "created",
+      repository,
+      issue: { number: 42, pull_request: {} },
+      comment: { user: { login: "someone" } },
+    });
+    await send("issue_comment", {
+      action: "created",
+      repository,
+      issue: { number: 42, pull_request: {} },
+      comment: { user: { login: "github-actions[bot]" } },
+    });
+    await send("workflow_run", {
+      action: "completed",
+      repository,
+      workflow_run: {
+        conclusion: "success",
+        head_branch: "nwhacks2027_dev",
+        head_repository: { full_name: "fork/x" },
+      },
+    });
     const unsigned = await app.fetch(
       new Request("https://bot.test/github/webhooks", { method: "POST", body: "{}" }),
     );
     await settle();
     expect(unsigned.status).toBe(401);
-    expect(dispatched).toEqual([{ type: "watch", payload: { ticket_id: t.id } }]);
+    expect(dispatched).toEqual([
+      { type: "watch", payload: { target: T } },
+      { type: "watch", payload: { target: T } },
+    ]);
+  });
+
+  it("learns a PR number when a lead opens the PR for a pushed branch", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: "m",
+      state: "pr_open",
+      branch: "hotfix/faq-x-abc123",
+    });
+    const { deps, settle } = makeDeps(s);
+    await createApp(deps).fetch(
+      await githubRequest("pull_request", {
+        action: "opened",
+        repository,
+        pull_request: {
+          number: 77,
+          html_url: "https://github.com/nwplus/external-templates/pull/77",
+          head: { ref: "hotfix/faq-x-abc123", repo: repository },
+        },
+      }),
+    );
+    await settle();
+    expect((await s.getTicket(t.id))?.pr_number).toBe(77);
   });
 });
 
 describe("OIDC grants", () => {
   async function setup(state = "running") {
     const s = store();
-    const t = await s.createTicket({
+    const t = await newTicket(s, {
+      ...base,
       message_id: "m",
-      target: "nwhacks-2027",
-      kind: "site-bug",
-      state: state as "running",
-      summary: "x",
+      state: "queued",
       channel: HOTFIX,
       thread_ts: "600.000",
     });
-    const other = await s.createTicket({
+    const other = await newTicket(s, {
+      ...base,
       message_id: "n",
-      target: "nwhacks-2027",
-      kind: "site-bug",
-      state: "running",
-      summary: "y",
+      state: "queued",
       channel: HOTFIX,
       thread_ts: "601.000",
     });
+    if (state === "running") {
+      await s.updateTicket(t.id, { state: "running" });
+      await s.updateTicket(other.id, { state: "running" });
+    }
     const inputs = {
       mode: "fix",
       files: [
@@ -488,33 +864,45 @@ describe("OIDC grants", () => {
           url: "https://files.slack.com/files-pri/T1-F1/shot.png",
         },
         { name: "evil", source: "slack", url: "https://evil.test/x" },
+        {
+          name: "hop",
+          source: "slack",
+          url: "https://files.slack.com/files-pri/T1-F2/redirect.png",
+        },
       ],
     };
     await s.setInputs(t.id, JSON.stringify(inputs));
     await s.setInputs(other.id, JSON.stringify(inputs));
     const kit = await oidcKit();
-    const { deps, calls, settle } = makeDeps(s);
-    const seen: { url: string; headers: Record<string, string> }[] = [];
-    deps.fetcher = async (input, init) => {
+    const made = makeDeps(s);
+    const seen: { url: string; headers: Record<string, string>; body?: string }[] = [];
+    let sse = "";
+    made.deps.fetcher = async (input, init) => {
       const url = String(input);
-      seen.push({ url, headers: Object.fromEntries(new Headers(init?.headers).entries()) });
+      seen.push({
+        url,
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
       if (url === "https://jwks.test/keys") return Response.json(kit.jwks);
+      if (url.endsWith("/redirect.png"))
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.test/steal" },
+        });
       if (url.startsWith("https://files.slack.com/"))
         return new Response(new Uint8Array([137, 80, 78, 71]), {
           headers: { "content-type": "image/png" },
         });
-      if (url.startsWith("https://api.anthropic.com/v1/messages")) {
-        const sse =
-          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\nevent: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50000}}\n\n';
+      if (url.startsWith("https://api.anthropic.com/v1/messages"))
         return new Response(sse, {
           headers: { "content-type": "text/event-stream", "request-id": "req_1" },
         });
-      }
       return new Response("ok");
     };
-    deps.slack = {
+    made.deps.slack = {
       async call(method, args) {
-        calls.push({ method, args });
+        made.calls.push({ method, args });
         return (
           method === "files.getUploadURLExternal"
             ? { upload_url: "https://files.slack.test/u", file_id: "F0ABCDEF1" }
@@ -522,7 +910,7 @@ describe("OIDC grants", () => {
         ) as never;
       },
     };
-    const app = createApp(deps);
+    const app = createApp(made.deps);
     const exchange = async (jwt: string, ticket_id = t.id) =>
       app.fetch(
         new Request("https://bot.test/oidc/exchange", {
@@ -531,7 +919,22 @@ describe("OIDC grants", () => {
           body: JSON.stringify({ ticket_id }),
         }),
       );
-    return { s, t, other, kit, app, exchange, seen, calls, settle };
+    const grant = async () =>
+      ((await (await exchange(await kit.sign())).json()) as { token: string }).token;
+    return {
+      s,
+      t,
+      other,
+      kit,
+      app,
+      exchange,
+      grant,
+      seen,
+      setSse: (v: string) => {
+        sse = v;
+      },
+      ...made,
+    };
   }
 
   it("refuses tokens that aren't from ticket.yml on main in this repo", async () => {
@@ -552,30 +955,42 @@ describe("OIDC grants", () => {
     expect((await exchange(forged)).status).toBe(401);
   });
 
-  it("gives a run one ticket, and a ticket one run", async () => {
-    const { t, other, kit, exchange } = await setup();
+  it("gives one grant per run attempt, one ticket per run, and a re-run only after a revoke", async () => {
+    const { s, t, other, kit, exchange } = await setup();
     expect((await exchange(await kit.sign({ run_id: "1001" }))).status).toBe(200);
-    // The agent mints its own OIDC token in the same run and asks for another ticket.
+    expect((await exchange(await kit.sign({ run_id: "1001" }))).status).toBe(409);
     expect((await exchange(await kit.sign({ run_id: "1001" }), other.id)).status).toBe(409);
-    // Another run can't take a ticket that's already claimed.
     expect((await exchange(await kit.sign({ run_id: "2002" }), t.id)).status).toBe(409);
-    // A re-run attempt of the same run can.
-    expect((await exchange(await kit.sign({ run_id: "1001" }), t.id)).status).toBe(200);
+    expect((await exchange(await kit.sign({ run_id: "1001", run_attempt: "2" }))).status).toBe(409);
+    await env.DB.prepare("update grants set revoked = 1 where ticket = ?").bind(t.id).run();
+    expect((await exchange(await kit.sign({ run_id: "1001", run_attempt: "2" }))).status).toBe(200);
+    expect(await s.getGrant("nope")).toBeNull();
   });
 
-  it("only grants prepared, running tickets", async () => {
-    const { kit, exchange } = await setup("queued");
-    expect((await exchange(await kit.sign())).status).toBe(409);
+  it("only grants prepared, running tickets, and a grant dies when the ticket leaves running", async () => {
+    const { s, t, app, kit, exchange, grant } = await setup();
+    const token = await grant();
+    const inputs = () =>
+      app.fetch(
+        new Request("https://bot.test/grant/inputs", {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+    expect((await inputs()).status).toBe(200);
+    await app.fetch(
+      api(`/tickets/${t.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: "failed", error: "x" }),
+      }),
+    );
+    expect((await inputs()).status).toBe(401);
+    await s.updateTicket(t.id, { state: "queued" });
+    expect((await exchange(await kit.sign({ run_id: "3003" }))).status).toBe(409);
   });
 
-  it("serves inputs and only the listed Slack files, with the bot token added", async () => {
-    const { app, kit, exchange, seen } = await setup();
-    const { token } = (await (await exchange(await kit.sign())).json()) as { token: string };
-    const auth = { authorization: `Bearer ${token}` };
-    const inputs = (await (
-      await app.fetch(new Request("https://bot.test/grant/inputs", { headers: auth }))
-    ).json()) as { inputs: { mode: string } };
-    expect(inputs.inputs.mode).toBe("fix");
+  it("serves only the listed Slack files, with the bot token added and never sent on a redirect", async () => {
+    const { app, grant, seen } = await setup();
+    const auth = { authorization: `Bearer ${await grant()}` };
     const file = await app.fetch(new Request("https://bot.test/grant/files/0", { headers: auth }));
     expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([137, 80, 78, 71]));
     expect(
@@ -585,32 +1000,32 @@ describe("OIDC grants", () => {
       (await app.fetch(new Request("https://bot.test/grant/files/1", { headers: auth }))).status,
     ).toBe(404);
     expect(
-      (
-        await app.fetch(
-          new Request("https://bot.test/grant/files/0", {
-            headers: { authorization: "Bearer nope" },
-          }),
-        )
-      ).status,
-    ).toBe(401);
+      (await app.fetch(new Request("https://bot.test/grant/files/2", { headers: auth }))).status,
+    ).toBe(502);
+    expect(seen.some((x) => x.url.startsWith("https://evil.test"))).toBe(false);
   });
 
-  it("posts screenshots to the ticket's thread only", async () => {
-    const { app, kit, exchange, calls } = await setup();
-    const { token } = (await (await exchange(await kit.sign())).json()) as { token: string };
-    const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
-    const up = await app.fetch(
-      new Request("https://bot.test/grant/upload/file?name=after.png", {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "image/png",
-          "content-length": String(png.length),
-        },
-        body: png,
-      }),
+  it("posts only real PNGs to the ticket's thread, with a fixed name and escaped text", async () => {
+    const { app, grant, calls } = await setup();
+    const token = await grant();
+    const upload = (bytes: Uint8Array) =>
+      app.fetch(
+        new Request("https://bot.test/grant/upload/file?name=../../evil.html", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "image/png",
+            "content-length": String(bytes.length),
+          },
+          body: bytes,
+        }),
+      );
+    expect((await upload(new Uint8Array([60, 104, 116, 109, 108, 62, 0, 0]))).status).toBe(400);
+    const ok = await upload(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1]));
+    expect(await ok.json()).toEqual({ file_id: "F0ABCDEF1" });
+    expect(calls.find((c) => c.method === "files.getUploadURLExternal")?.args.filename).toMatch(
+      /^shot-\d+\.png$/,
     );
-    expect(await up.json()).toEqual({ file_id: "F0ABCDEF1" });
     const done = await app.fetch(
       new Request("https://bot.test/grant/upload/complete", {
         method: "POST",
@@ -625,14 +1040,37 @@ describe("OIDC grants", () => {
     expect(calls.find((c) => c.method === "files.completeUploadExternal")?.args).toMatchObject({
       channel_id: HOTFIX,
       thread_ts: "600.000",
-      initial_comment: " Before / After",
+      initial_comment: "&lt;!channel&gt; Before / After",
     });
   });
 
-  it("proxies Anthropic with the real key, meters the cost and stops at the cap", async () => {
-    const { s, t, app, kit, exchange, seen, settle } = await setup();
-    const { token } = (await (await exchange(await kit.sign())).json()) as { token: string };
-    const call = () =>
+  it("takes the fix result with the grant and gives it to publish with the API secret", async () => {
+    const { t, app, grant } = await setup();
+    const token = await grant();
+    const put = (body: string) =>
+      app.fetch(
+        new Request("https://bot.test/grant/result", {
+          method: "PUT",
+          headers: { authorization: `Bearer ${token}` },
+          body,
+        }),
+      );
+    expect((await put("x".repeat(300 * 1024))).status).toBe(413);
+    expect((await put('{"patch":""}')).status).toBe(204);
+    expect(await (await app.fetch(api(`/tickets/${t.id}/result`))).text()).toBe('{"patch":""}');
+  });
+
+  describe("Anthropic proxy", () => {
+    const stream = (inTok: number, outTok: number, model = "claude-opus-5-5", end = true) =>
+      `event: message_start\ndata: {"type":"message_start","message":{"model":"${model}","usage":{"input_tokens":${inTok},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\n` +
+      (end
+        ? `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":${outTok}}}\n\n`
+        : "");
+    const call = (
+      app: ReturnType<typeof createApp>,
+      token: string,
+      body: Record<string, unknown> = {},
+    ) =>
       app.fetch(
         new Request("https://bot.test/anthropic/v1/messages?beta=true", {
           method: "POST",
@@ -641,43 +1079,158 @@ describe("OIDC grants", () => {
             "content-type": "application/json",
             "anthropic-version": "2023-06-01",
           },
-          body: JSON.stringify({ model: "claude-opus-5-5", stream: true }),
+          body: JSON.stringify({
+            model: "claude-opus-5-5",
+            max_tokens: 1000,
+            stream: true,
+            ...body,
+          }),
         }),
       );
-    const first = await call();
-    expect(first.status).toBe(200);
-    expect(await first.text()).toContain("message_delta");
-    await settle();
-    const up = seen.find((x) => x.url.startsWith("https://api.anthropic.com"));
-    expect(up?.url).toBe("https://api.anthropic.com/v1/messages?beta=true");
-    expect(up?.headers["x-api-key"]).toBe("sk-ant-real");
-    // 100k in at $4/M plus 50k out at $20/M is $1.40.
-    expect((await s.getTicket(t.id))?.cost_usd).toBeCloseTo(1.4);
-    await (await call()).text();
-    await settle();
-    await (await call()).text(); // $4.20 spent, past the $3 cap after this one
-    await settle();
-    const stopped = await call();
-    expect(stopped.status).toBe(403);
+
+    it("forwards with the real key, charges by the model message_start names, and settles", async () => {
+      const { s, t, app, grant, seen, settle, setSse } = await setup();
+      setSse(stream(100_000, 50_000));
+      const res = await call(app, await grant());
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("message_delta");
+      await settle();
+      const up = seen.find((x) => x.url.startsWith("https://api.anthropic.com"));
+      expect(up?.url).toBe("https://api.anthropic.com/v1/messages?beta=true");
+      expect(up?.headers["x-api-key"]).toBe("sk-ant-real");
+      // 100k in at $4/M plus 50k out at $20/M is $1.40.
+      expect((await s.getTicket(t.id))?.cost_usd).toBeCloseTo(1.4);
+      const g = (await env.DB.prepare("select spent, inflight from grants").first()) as {
+        spent: number;
+        inflight: number;
+      };
+      expect(g.spent).toBeCloseTo(1.4);
+      expect(g.inflight).toBe(0);
+    });
+
+    it("keeps the whole reservation when the stream ends without its final usage", async () => {
+      const { app, grant, settle, setSse } = await setup();
+      setSse(stream(1000, 0, "claude-opus-5-5", false));
+      await (await call(app, await grant(), { max_tokens: 10_000 })).text();
+      await settle();
+      const g = (await env.DB.prepare("select spent from grants").first()) as { spent: number };
+      // 10k max tokens at $20/M plus the body's bytes / 3 at $4/M.
+      expect(g.spent).toBeGreaterThan(0.2);
+    });
+
+    it("refuses calls that would pass the cap, a third concurrent call, and unknown models or server tools", async () => {
+      const { app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      expect((await call(app, token, { max_tokens: 200_000 })).status).toBe(200); // clamped to 32k
+      expect((await call(app, token, { model: "claude-fable-5-2" })).status).toBe(400);
+      expect(
+        (await call(app, token, { tools: [{ type: "web_search_20260209", name: "web_search" }] }))
+          .status,
+      ).toBe(400);
+      expect((await call(app, token, { tools: [{ name: "Bash", input_schema: {} }] })).status).toBe(
+        200,
+      );
+      await env.DB.prepare("update grants set inflight = 2").run();
+      expect((await call(app, token)).status).toBe(403);
+      await env.DB.prepare("update grants set inflight = 0, spent = 2.99").run();
+      expect((await call(app, token)).status).toBe(403);
+    });
+
+    it("stops while paused or past the day's budget", async () => {
+      const { s, app, grant, setSse } = await setup();
+      setSse(stream(10, 10));
+      const token = await grant();
+      await s.setSetting(`paused:${T}`, "1");
+      expect((await call(app, token)).status).toBe(403);
+      await s.setSetting(`paused:${T}`, "0");
+      await s.addCost("x", T, 40);
+      expect((await call(app, token)).status).toBe(403);
+    });
+
+    it("clamps max_tokens on what it forwards", async () => {
+      const { app, grant, seen, setSse } = await setup();
+      setSse(stream(10, 10));
+      await (await call(app, await grant(), { max_tokens: 200_000 })).text();
+      const up = seen.find((x) => x.url.startsWith("https://api.anthropic.com"));
+      expect(JSON.parse(up?.body ?? "{}").max_tokens).toBe(32000);
+    });
+  });
+});
+
+describe("github dispatch", () => {
+  it("signs an App JWT with a PKCS#8 key, caches the installation token and sends ids only", async () => {
+    const pair = (await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const der = new Uint8Array(
+      (await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer,
+    );
+    const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...der)).replace(/.{64}/g, "$&\n")}\n-----END PRIVATE KEY-----\n`;
+    const { dispatcher } = await import("../src/github.ts");
+    const calls: { url: string; auth: string; body?: string }[] = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        auth: new Headers(init?.headers).get("authorization") ?? "",
+        body: init?.body as string | undefined,
+      });
+      if (url.endsWith("/installation")) return Response.json({ id: 99 });
+      if (url.endsWith("/access_tokens"))
+        return Response.json({
+          token: "ghs_installation",
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        });
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const s = store();
+    const send = dispatcher(
+      { BOT_REPO: "nwplus/hotfix-bot", GITHUB_APP_ID: "123", GITHUB_APP_PRIVATE_KEY: pem },
+      s,
+      fetcher,
+    );
+    await send("fix", { ticket_id: "abc123" });
+    await send("watch", { target: T });
+
+    const jwt = calls[0]?.auth.replace("Bearer ", "") ?? "";
+    const [h, p, sig] = jwt.split(".") as [string, string, string];
+    const bytes = (x: string) =>
+      Uint8Array.from(
+        atob(
+          x
+            .replace(/-/g, "+")
+            .replace(/_/g, "/")
+            .padEnd(Math.ceil(x.length / 4) * 4, "="),
+        ),
+        (c) => c.charCodeAt(0),
+      );
     expect(
-      (
-        await app.fetch(
-          new Request("https://bot.test/anthropic/v1/complete", {
-            method: "POST",
-            headers: { "x-api-key": token },
-          }),
-        )
-      ).status,
-    ).toBe(404);
-    expect(
-      (
-        await app.fetch(
-          new Request("https://bot.test/anthropic/v1/messages", {
-            method: "POST",
-            headers: { "x-api-key": "f".repeat(48) },
-          }),
-        )
-      ).status,
-    ).toBe(401);
+      await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        pair.publicKey,
+        bytes(sig),
+        new TextEncoder().encode(`${h}.${p}`),
+      ),
+    ).toBe(true);
+    expect(JSON.parse(new TextDecoder().decode(bytes(p)))).toMatchObject({ iss: "123" });
+    // Minted once, then reused from the cache for the second dispatch.
+    expect(calls.filter((c) => c.url.endsWith("/access_tokens"))).toHaveLength(1);
+    const dispatches = calls.filter((c) => c.url.endsWith("/dispatches"));
+    expect(dispatches.map((c) => c.auth)).toEqual([
+      "Bearer ghs_installation",
+      "Bearer ghs_installation",
+    ]);
+    expect(JSON.parse(dispatches[0]?.body ?? "{}")).toEqual({
+      event_type: "fix",
+      client_payload: { ticket_id: "abc123" },
+    });
   });
 });

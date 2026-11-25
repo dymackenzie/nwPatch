@@ -1,19 +1,31 @@
 import type { Target } from "@nwplus/hotfix-targets";
+import shipped from "../gen/targets.gen.json";
 import type { Deps } from "../src/app.ts";
 import type { Slack } from "../src/slack.ts";
-import type { Store } from "../src/store.ts";
-import shipped from "../src/targets.gen.json";
+import type { NewTicket, Store } from "../src/store.ts";
 
 export const LEAD = "U0LEAD0001";
 export const MEMBER = "U0MEMBER01";
 export const GUEST = "U0GUEST001";
 export const HOTFIX = "C0HOTFIX01";
 export const QA = "C0GENERAL1";
+export const OUTSIDE = "C0NOTIN001";
+export const DESIGNER = "U0DESIGN01";
 
 export const target: Target = {
   ...(shipped[0] as Target),
   slack: { channels: [HOTFIX], leads: [LEAD] },
+  areas: (shipped[0] as Target).areas.map((a) =>
+    a.design
+      ? {
+          ...a,
+          design: { ...a.design, frame_pack: { ...a.design.frame_pack, uploaders: [DESIGNER] } },
+        }
+      : a,
+  ),
 };
+
+export const newTicket = async (s: Store, t: NewTicket) => (await s.createTicket(t)).ticket;
 
 export type Call = { method: string; args: Record<string, unknown> };
 
@@ -27,6 +39,8 @@ export function fakeSlack(opts: { slowMs?: number } = {}) {
         const id = args.user as string;
         return { user: { id, is_restricted: id === GUEST } } as never;
       }
+      if (method === "conversations.replies" && args.channel === OUTSIDE)
+        throw new Error("slack conversations.replies: not_in_channel");
       return { ok: true, ts: "1790000000.000100" } as never;
     },
   };
@@ -52,10 +66,18 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
       anthropic: "sk-ant-real",
     },
     oidc: OIDC,
+    proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };
-  return { deps, calls, dispatched, settle: () => Promise.all(pending) };
+  // Deferred work can defer more, so wait until nothing new turns up.
+  const settle = async () => {
+    for (let seen = -1; seen !== pending.length; ) {
+      seen = pending.length;
+      await Promise.all(pending);
+    }
+  };
+  return { deps, calls, dispatched, settle };
 }
 
 const enc = new TextEncoder();
@@ -145,6 +167,7 @@ export async function oidcKit() {
       job_workflow_ref: "nwplus/hotfix-bot/.github/workflows/ticket.yml@refs/heads/main",
       event_name: "workflow_dispatch",
       run_id: "1001",
+      run_attempt: "1",
       runner_environment: "github-hosted",
       ...over,
     };
