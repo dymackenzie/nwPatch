@@ -1,0 +1,61 @@
+name: watch
+
+# Webhooks from the GitHub App drive this (preview comments, merges, deploys). The cron is only a
+# backstop: scheduled runs can start late, and switch off after 60 days without repo activity.
+on:
+  repository_dispatch:
+    types: [watch]
+  workflow_dispatch:
+    inputs:
+      ticket_id:
+        description: Ticket id, or "all"
+        required: false
+        default: all
+  schedule:
+    - cron: "*/10 * * * *"
+
+permissions: {}
+
+concurrency:
+  group: watch-${{ github.event.client_payload.ticket_id || inputs.ticket_id || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id || 'all' }}
+      WORKER_URL: ${{ vars.WORKER_URL }}
+    steps:
+      - name: Check the id
+        run: '[[ "$TICKET_ID" == all || "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+      - name: App token
+        id: app
+        if: vars.HOTFIX_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: read
+      - name: Watch
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+        run: node jobs/src/watch.ts "$TICKET_ID"

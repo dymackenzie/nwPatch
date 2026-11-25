@@ -1,0 +1,45 @@
+name: frames
+
+# /hotfix frames refresh. Design checks refresh the pack themselves when the Figma file changed.
+on:
+  repository_dispatch:
+    types: [frames]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target id
+        required: true
+        default: nwhacks-2027
+
+permissions: {}
+
+concurrency:
+  group: frames-${{ github.event.client_payload.target || inputs.target }}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ github.event.client_payload.target || inputs.target }}
+      WORKER_URL: ${{ vars.WORKER_URL }}
+    steps:
+      - name: Check the id
+        run: '[[ "$TARGET" =~ ^[a-z0-9-]+$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Refresh
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
+        run: node jobs/src/frames.ts refresh "$TARGET" --force
