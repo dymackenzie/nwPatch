@@ -115,14 +115,26 @@ Until it lands, `pr_gate: none` keeps a person between the agent's code and thos
 
 Someone with Firebase access runs `firebase hosting:channel:list --site dev-nwplus-root --project nwplus-ubc-dev`. The site allows 50 channels including live, every external-templates PR from any site branch deploys there, and each lasts 10 days. Both Firebase projects are already on Blaze.
 
-## 12. Optional: fixes on the owner's Claude plan
+## 12. Optional: fixes on a lead's Claude plan
 
-A fallback for when the API path can't run (no key, or the day's budget is spent), or when the owner would rather spend their plan. Anthropic's terms let a subscriber run Claude Code in CI for their own work, but a tool other people trigger has to use an API key. So a run on the plan only ever starts when the owner presses the button themselves: the Worker records each press, `prepare` checks for an unused one before the run, and each press allows one run. Nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or follow-ups) can start one.
+A fallback for when the API path can't run (no key, or the day's budget is spent), or when a lead would rather spend their own plan. Any lead can connect their own plan, and a run always uses the plan of the person who pressed the button: nothing is pooled, and nothing ever falls back from one person's plan to another's. Anthropic's terms let a subscriber run Claude Code in CI for their own work, but a tool other people trigger has to use an API key, so a run on someone's plan only ever starts when that person presses "Fix with my Claude plan" (or "Run the follow-up with my Claude plan") themselves. The Worker records each press, `prepare` checks for an unused one and gets the presser's id back, and each press allows one run. Nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or follow-ups) can start one.
 
 Triage and the design check always use the API key (step 2), since they run on everyone's messages.
 
-1. On the owner's own machine, run `claude setup-token` and save the token in a password manager. Don't paste it anywhere else.
-2. In `nwplus/hotfix-bot`, Settings, Environments, New environment, `claude-subscription`. Under deployment branches, allow `main` only. Add the environment secret `CLAUDE_CODE_OAUTH_TOKEN` with the token. Only the `fix-subscription` job uses this environment (CI checks).
-3. Set the owner's Slack member id in two places: the repo variable `SUBSCRIPTION_OWNER`, and `SUBSCRIPTION_OWNER` under `[vars]` in `worker/wrangler.toml`, then `pnpm --filter @nwplus/hotfix-worker run deploy`. Empty turns the feature off.
+### Connect a lead's plan
 
-Ticket posts then get a "Fix with <name>'s plan" button, and only the owner can press it. A run on the plan uses the owner's own plan limits, one at a time, and the dollar caps don't apply (the turn and time limits do). Claude Code talks to Anthropic directly with the token, never through the Worker. On that VM, the agent and the target's build run as a separate user with no sudo, and its traffic is limited to the hosts in the target file's `egress` list plus Anthropic, the Worker, npm, GitHub and the site's own URLs.
+1. The lead runs `claude setup-token` on their own machine and keeps the token in their password manager. Nobody else needs to see it.
+2. A repo admin, in `nwplus/hotfix-bot`, Settings, Environments, New environment: `claude-plan-<their Slack member id>` (for example `claude-plan-U0123ABCDEF`). Under deployment branches, allow `main` only.
+3. The admin adds the lead's Slack id to `PLAN_OWNERS` under `[vars]` in `worker/wrangler.toml` (comma-separated), commits it, and runs `pnpm --filter @nwplus/hotfix-worker run deploy`. That list is the one place connected plans are set; an empty list turns the buttons off.
+4. The lead pastes their own token into that environment's `CLAUDE_CODE_OAUTH_TOKEN` secret, on the environment's settings page or with `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/hotfix-bot`, which prompts for it. GitHub can't show a secret once it's saved, so nobody can read it back, admins included.
+5. They rotate it after launch week (`docs/runbook.md`).
+
+A lead who hasn't connected a plan and presses the button gets a short note pointing here. The environment is named only from the presser's id that `prepare` gets back from the Worker, after the id is checked against `^U[A-Z0-9]{8,12}$`; `prepare` refuses the run if the presser isn't in the list, since GitHub would otherwise create an empty environment for a name it doesn't know.
+
+### Disconnect a plan
+
+Remove their id from `PLAN_OWNERS` and redeploy the Worker, then delete their `claude-plan-<id>` environment (which deletes the secret). They can also revoke the token in their Claude account settings.
+
+### What a run on a plan uses
+
+The presser's own plan limits, one run at a time per plan (runs on different people's plans can go side by side), and the ticket records whose plan ran it. The dollar caps don't apply; the turn and time limits do. Claude Code talks to Anthropic directly with the token, never through the Worker. On that VM, the agent and the target's build run as a separate user with no sudo, and its traffic is limited to the hosts in the target file's `egress` list plus Anthropic, the Worker, npm, GitHub and the site's own URLs.

@@ -11,7 +11,7 @@ Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 a
 6. New setup since round 1: two Anthropic workspaces (agent key in the Worker only), repo variables HOTFIX_APP_SLUG and FIREBASE_DEV_WEB_CONFIG, the App's Issues: read permission. docs/setup.md has the order.
 5. Commit: nothing is committed yet. The commit split I'd suggest is in the session summary.
 
-7. Optional, the Claude plan path: run `claude setup-token`, make the `claude-subscription` environment (main only) with the token, and set SUBSCRIPTION_OWNER in the repo variables and wrangler.toml (docs/setup.md step 12). Rotate the token after launch week.
+7. Optional, leads' Claude plans: for each lead who wants one, a `claude-plan-<slack id>` environment (main only), their id in PLAN_OWNERS in wrangler.toml, and their own token set by them (docs/setup.md step 12). Rotate after launch week.
 
 ## Me (next session)
 

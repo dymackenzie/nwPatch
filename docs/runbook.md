@@ -12,11 +12,11 @@
 - GitHub App key: generate a new one, update `HOTFIX_APP_PRIVATE_KEY` (PEM) and the Worker's `GITHUB_APP_PRIVATE_KEY` (PKCS#8, see setup), then delete the old key on the App's page.
 - Figma: tokens last 90 days at most. Make a new one, update `FIGMA_TOKEN`, put the new date in `figma.token_expires`, commit and run `pnpm --filter @nwplus/hotfix-worker run deploy` so the reminder knows.
 
-- The owner's Claude plan token (setup step 12): rotate it after launch week. Run `claude setup-token` again on the owner's machine, replace the `CLAUDE_CODE_OAUTH_TOKEN` secret in the `claude-subscription` environment, and revoke the old one from the owner's Claude account settings.
+- A lead's Claude plan token (setup step 12): each lead rotates their own after launch week. They run `claude setup-token` again, set the new one with `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<their id> --repo nwplus/hotfix-bot`, and revoke the old one in their Claude account settings.
 
-## Runs on the owner's plan
+## Runs on a lead's plan
 
-Only the owner's own press of a "Fix with <name>'s plan" or "Run the follow-up on <name>'s plan" button starts one, because Anthropic's terms only let a subscriber run Claude Code for their own work; anything other people trigger uses the API key. Each press allows one run. A fix made on the plan never follows up by itself: replies in its thread get the follow-up button instead. A lead's Fix it anyway or Retry always runs on the API. Runs use the owner's plan limits, one at a time (the `claude-subscription` concurrency group), so a busy QA day can queue them. If a run's build fails to reach a host, add it to the area's `egress` list in the target file.
+Only a connected lead's own press of "Fix with my Claude plan" or "Run the follow-up with my Claude plan" starts one, and it always runs on that person's plan, never anyone else's: Anthropic's terms only let a subscriber run Claude Code for their own work, and anything other people trigger uses the API key. Each press allows one run. A fix made on a plan never follows up by itself: replies in its thread get the follow-up button instead. A lead's Fix it anyway or Retry always runs on the API. Each plan runs one job at a time (its own concurrency group), so one busy lead's runs queue while others' go ahead. If a run's build fails to reach a host, add it to the area's `egress` list in the target file. To connect or disconnect a lead, see setup step 12.
 
 ## Re-enable the watcher's cron
 
