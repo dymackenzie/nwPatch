@@ -1,0 +1,52 @@
+# The hotfix bot's Slack app. Create it at api.slack.com/apps -> "From an app manifest", swap
+# WORKER_HOST for the Worker's host, then ask a workspace admin to install it (docs/setup.md).
+# Keep it an internal app: apps distributed outside the Marketplace get 1 conversations.replies
+# call a minute and 15 messages, which can't read a QA thread.
+display_information:
+  name: Hotfix bot
+  description: Turns QA replies into draft PRs with before and after screenshots.
+  background_color: "#1f2a24"
+features:
+  bot_user:
+    display_name: hotfix-bot
+    always_online: true
+  shortcuts:
+    - name: Track QA thread
+      type: message
+      callback_id: track_qa_thread
+      description: Watch this thread's replies for site bugs
+    - name: Send to hotfix bot
+      type: message
+      callback_id: send_to_hotfix_bot
+      description: Triage this message as a report
+  slash_commands:
+    - command: /hotfix
+      url: https://WORKER_HOST/slack/commands
+      description: Tickets, spend, frames, pause and resume
+      usage_hint: status | frames | frames refresh | pause | resume
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - channels:history
+      - groups:history
+      - chat:write
+      - files:read
+      - files:write
+      - reactions:read
+      - reactions:write
+      - users:read
+      - commands
+settings:
+  event_subscriptions:
+    request_url: https://WORKER_HOST/slack/events
+    bot_events:
+      - message.channels
+      - message.groups
+      - reaction_added
+  interactivity:
+    is_enabled: true
+    request_url: https://WORKER_HOST/slack/interactions
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
