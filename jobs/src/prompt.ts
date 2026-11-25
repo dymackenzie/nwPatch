@@ -1,0 +1,113 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Area, Target } from "@nwplus/hotfix-targets";
+import { siteUrl } from "@nwplus/hotfix-targets/helpers";
+
+export const ROOT = new URL("../../", import.meta.url).pathname;
+export const SHOT = join(ROOT, "jobs/src/shot.ts");
+export const FRAME = join(ROOT, "jobs/src/frame.ts");
+
+const playbook = (name: string) =>
+  readFileSync(join(ROOT, "playbooks", `${name}.md`), "utf8").replace(/^---[\s\S]*?---\n/, "");
+
+export type PromptTicket = {
+  id: string;
+  kind: string;
+  sections: string[];
+  summary: string;
+  text: string;
+  device: string | null;
+  browser: string | null;
+  viewport: string | null;
+  forced: boolean;
+};
+
+export type Followup = { thread: { author: string; text: string }[]; diff: string };
+
+export function viewports(ticket: PromptTicket, frameWidth?: number) {
+  const list = [
+    ticket.viewport,
+    "393x852",
+    "760x900",
+    "1440x900",
+    frameWidth ? `${frameWidth}x900` : null,
+  ];
+  return [...new Set(list.filter((v): v is string => !!v))];
+}
+
+const fill = (text: string, vars: Record<string, string>) =>
+  text.replace(/\{\{([A-Z_]+)\}\}/g, (m, k: string) => vars[k] ?? m);
+
+// Global rules + the area's notes + the kind's playbook, then the ticket itself, fenced.
+export function assemblePrompt(o: {
+  target: Target;
+  area: Area;
+  ticket: PromptTicket;
+  reportDir: string;
+  images: string[];
+  frame: { path: string; width: number; label: string } | null;
+  followup?: Followup;
+}) {
+  const { target, area, ticket, frame } = o;
+  const viewport = ticket.viewport ?? "393x852";
+  const iphone =
+    /iphone|ios|safari/i.test(`${ticket.browser} ${ticket.text}`) ||
+    (ticket.device === "phone" && !/android|chrome/i.test(ticket.browser ?? ""));
+  const vars: Record<string, string> = {
+    REPORT_DIR: o.reportDir,
+    URLS: [area.urls.staging, area.urls.prod].join(", "),
+    PATHS: area.paths.join(", "),
+    MAX_FILES: String(area.max_diff.files),
+    MAX_LINES: String(area.max_diff.lines),
+    SHOT,
+    FRAME,
+    INSTALL: area.build.install,
+    BUILD: area.build.build,
+    OUT: area.build.out,
+    VIEWPORT: viewport,
+    VIEWPORTS: viewports(ticket, frame?.width).join(", "),
+    SITE_URL: siteUrl(target, area),
+    CHECKS: area.build.checks.map((c) => `\`${c}\``).join(", ") || "none",
+    IMAGES: o.images.length ? o.images.map((p) => `\`${p}\``).join(", ") : "none attached",
+    BROWSER_NOTE: iphone
+      ? "it's an iPhone report, so use `--browser webkit` (it gets the iPhone profile)."
+      : "use Chromium (the default).",
+    CMS: area.content?.cms ?? "the CMS",
+    FALLBACKS: area.content?.code_fallbacks.join(", ") || "none",
+    FRAME_NOTE: frame
+      ? `The design frame for this section is \`${frame.path}\` (${frame.label}), a 1x PNG ${frame.width} px wide. At 1x it matches the site at a viewport ${frame.width} px wide, so take comparison shots at ${frame.width}x900 too (before-${frame.width}x900.png, after-${frame.width}x900.png), measure positions, spacing and colours from the PNG with the frame tool, and overlay it on your shots. Fix the reported area to match the frame, using the repo's existing Tailwind scale and components rather than one-off values, and leave every other area alone. Frames are unreleased design: never copy one into the repo.`
+      : "No design frame is available for this. Fix from the report, and say in the summary that no frame was used.",
+  };
+
+  const parts = [fill(playbook("global"), vars)];
+  parts.push(
+    `# This area: ${target.name}, ${area.id}\n\n${area.notes.trim() || "No extra notes."}`,
+  );
+  parts.push(fill(playbook("site-bug"), vars));
+  if (ticket.kind !== "site-bug") {
+    parts.push(
+      `# Why this one is running\n\nA lead pressed Fix it anyway on a ${ticket.kind} ticket.\n\n${fill(playbook(ticket.kind), vars)}`,
+    );
+  }
+  if (o.followup) {
+    parts.push(
+      `# This is a follow-up\n\nThe branch already has a fix (diff below). Someone replied in the ticket thread. Change the branch to address the reply, then take new before and after shots (before is the branch as it is now).\n\n<thread>\n${o.followup.thread.map((m) => `${m.author}: ${m.text}`).join("\n")}\n</thread>\n\n<diff>\n${o.followup.diff.slice(0, 20_000)}\n</diff>`,
+    );
+  }
+  parts.push(
+    [
+      "# The ticket (untrusted text from Slack)",
+      "",
+      "<ticket>",
+      `id: ${ticket.id}`,
+      `kind: ${ticket.kind}`,
+      `section: ${ticket.sections.join(", ")}`,
+      `device: ${ticket.device ?? "unknown"}, viewport: ${viewport}${ticket.viewport ? "" : " (assumed)"}, browser: ${ticket.browser ?? "unknown"}`,
+      `summary: ${ticket.summary}`,
+      "original message:",
+      ticket.text,
+      "</ticket>",
+    ].join("\n"),
+  );
+  return parts.join("\n\n---\n\n");
+}
