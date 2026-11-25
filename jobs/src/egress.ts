@@ -10,7 +10,7 @@ const ALWAYS = [
   "objects.githubusercontent.com",
 ];
 
-// Every host the agent user may reach on a run on the owner's plan.
+// Every host the agent user may reach on a run on a lead's own plan.
 export function egressHosts(area: Area, workerUrl: string) {
   const hosts = [
     ...ALWAYS,

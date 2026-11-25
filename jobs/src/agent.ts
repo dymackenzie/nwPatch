@@ -44,7 +44,7 @@ export function agentEnv(
     NEXT_TELEMETRY_DISABLED: "1",
   };
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
-  // On the owner's plan Claude Code talks to Anthropic directly with their token; it never goes
+  // On a lead's own plan Claude Code talks to Anthropic directly with their token; it never goes
   // through the Worker, and no API key or proxy is set. Otherwise, in Actions, the agent uses the
   // Worker's proxy with this ticket's grant, and locally the logged-in claude CLI.
   if (base.HOTFIX_AUTH === "subscription") {
@@ -90,7 +90,7 @@ export async function runAgent(o: {
     process.env.HOTFIX_AGENT_MODEL ?? "claude-opus-5-5",
     "--max-turns",
     String(o.maxTurns ?? 80),
-    // The dollar cap is for the club's key; a run on the owner's plan keeps the turn and time limits.
+    // The dollar cap is for the club's key; a run on a lead's own plan keeps the turn and time limits.
     ...(process.env.HOTFIX_AUTH === "subscription"
       ? []
       : ["--max-budget-usd", String(o.budgetUsd)]),

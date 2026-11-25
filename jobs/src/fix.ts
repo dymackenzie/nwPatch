@@ -32,7 +32,11 @@ import {
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
 import { assemblePrompt, type Followup, type PromptTicket } from "./prompt.ts";
-import { planButton, planOwner } from "./report.ts";
+import { planButton, plansOn } from "./report.ts";
+
+// A Slack user id, checked before it goes into an environment name.
+export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;
+
 import { measure } from "./shot.ts";
 
 export const branchName = (section: string, summary: string, id: string) =>
@@ -174,7 +178,7 @@ export async function prepare(
   ticketId: string,
   followupTs?: string,
   auth = "api",
-): Promise<Inputs | null> {
+): Promise<(Inputs & { plan_owner: string | null }) | null> {
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
@@ -183,22 +187,25 @@ export async function prepare(
   const mode = followupTs ? "followup" : "fix";
   const fail = (error: string) =>
     api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "failed", error } });
+  // Whose plan: only ever the presser, as the Worker confirms from the unused press it holds.
+  // Nothing in the dispatch names an owner, and nothing falls back to anyone else's plan.
   const plan = auth === "subscription";
+  let planOwner: string | null = null;
   if (plan) {
     const claimed =
-      ticket.auth === "subscription" &&
-      (await api(`/tickets/${ticket.id}/claim-press`, {
-        method: "POST",
-        body: { run_id: need("GITHUB_RUN_ID"), kind: mode },
-      })
-        .then(() => true)
-        .catch(() => false));
-    if (!claimed) {
+      ticket.auth === "subscription"
+        ? await api<{ owner?: string }>(`/tickets/${ticket.id}/claim-press`, {
+            method: "POST",
+            body: { run_id: need("GITHUB_RUN_ID"), kind: mode },
+          }).catch(() => null)
+        : null;
+    planOwner = claimed?.owner && PLAN_OWNER_ID.test(claimed.owner) ? claimed.owner : null;
+    if (!planOwner) {
       if (ticket.channel && ticket.thread_ts)
         await post(
           ticket.channel,
           ticket.thread_ts,
-          "A run on the owner's plan was asked for without their press, so it didn't start.",
+          "A run on a Claude plan was asked for without a connected lead's press, so it didn't start.",
         );
       return null;
     }
@@ -208,7 +215,7 @@ export async function prepare(
     if (ticket.state !== "queued") return null;
     // Never a second PR for the same ticket: previews are capped at 50 channels per site.
     if (ticket.pr_number) return null;
-    // The owner's press counts like Fix it anyway, and the dollar caps don't apply to their plan.
+    // The press counts like Fix it anyway, and the dollar caps don't apply to someone's own plan.
     const forced = ticket.force === 1 || plan;
     const s = await api<{ paused: boolean; spent_today: number; per_day_usd: number }>(
       `/state/${target.id}`,
@@ -219,15 +226,14 @@ export async function prepare(
       (!forced && s.paused && "the bot is paused") ||
       (!forced && s.spent_today >= s.per_day_usd && "today's budget is used up") ||
       (target.phase === "frozen" && "the site is archived");
-    const owner = await planOwner();
-    if (blocked && owner && blocked === "today's budget is used up") {
-      // With a plan owner set, a ticket the API budget can't cover waits for their button.
+    if (blocked === "today's budget is used up" && (await plansOn())) {
+      // With plans connected, a ticket the API budget can't cover waits for someone's button.
       await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text = `Not starting on the API: ${blocked}.`;
       if (ticket.channel && ticket.thread_ts) {
         await post(ticket.channel, ticket.thread_ts, text, [
           { type: "section", text: { type: "mrkdwn", text } },
-          { type: "actions", elements: [planButton(owner, ticket.id)] },
+          { type: "actions", elements: [planButton(ticket.id)] },
         ]);
       }
       return null;
@@ -331,7 +337,7 @@ export async function prepare(
     hashes,
   };
   await api(`/tickets/${ticket.id}/inputs`, { method: "PUT", body: inputs });
-  return inputs;
+  return { ...inputs, plan_owner: planOwner };
 }
 
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
@@ -485,6 +491,9 @@ if (import.meta.main) {
       output("base", inputs.base);
       output("build_env", area?.build.env ?? "");
       output("auth", auth);
+      // The only source of the plan environment's name: the presser, as the Worker confirmed.
+      if (inputs.plan_owner && PLAN_OWNER_ID.test(inputs.plan_owner))
+        output("plan_owner", inputs.plan_owner);
     }
   } else if (cmd === "fetch" && a && b) {
     const job = await fetchInputs(a, b);

@@ -49,25 +49,22 @@ const button = (text: string, action_id: string, value: string) => ({
 });
 
 // extra lines are the bot's own text (already escaped where they quote anything).
-// The plan owner's display name, when fixing on a Claude plan is turned on.
-export async function planOwner() {
-  const id = process.env.SUBSCRIPTION_OWNER;
-  if (!id) return undefined;
-  const { user } = await slack<{
-    user: { real_name?: string; profile?: { display_name?: string } };
-  }>("users.info", { user: id });
-  return user.profile?.display_name || user.real_name || "the owner";
-}
+// Whether any lead has connected a Claude plan (the Worker holds the list).
+// A failed check means no plan button, never a lost ticket post.
+export const plansOn = async () =>
+  api<{ on: boolean } | null>("/plans")
+    .then((r) => r?.on === true)
+    .catch(() => false);
 
-export const planButton = (owner: string, id: string) =>
-  button(`Fix with ${slackText(owner)}'s plan`.slice(0, 75), "fix_subscription", id);
+// Runs on the presser's own plan; the Worker refuses anyone who hasn't connected one.
+export const planButton = (id: string) => button("Fix with my Claude plan", "fix_subscription", id);
 
-// plan: the owner's name, which adds the button only they can press to run the fix on their plan.
+// plan: add the button a lead with a connected Claude plan presses to run the fix on it.
 export function ticketBlocks(
   t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
   extra: string[],
   link: string | null,
-  plan?: string,
+  plan = false,
 ) {
   const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
     .filter(Boolean)
@@ -92,7 +89,7 @@ export function ticketBlocks(
     );
   if (t.state === "failed") actions.push(button("Retry", "retry", t.id));
   if (plan && ["routed", "triaged", "queued", "failed"].includes(t.state))
-    actions.push(planButton(plan, t.id));
+    actions.push(planButton(t.id));
   if (actions.length) blocks.push({ type: "actions", elements: actions });
   return blocks;
 }
@@ -156,7 +153,7 @@ export async function report(dir: string) {
   const hotfix = target.slack.channels[0] as string;
   const topLevelHere = !r.thread_ts && target.slack.channels.includes(r.channel);
   const reportable = t.items.filter((it) => it.kind !== "duplicate" && it.kind !== "not_site");
-  const plan = await planOwner();
+  const plan = await plansOn();
   const link = (
     await slack<{ permalink: string }>("chat.getPermalink", {
       channel: r.channel,
