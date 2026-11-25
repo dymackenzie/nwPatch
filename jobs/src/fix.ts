@@ -15,9 +15,19 @@ import { getTarget } from "@nwplus/hotfix-targets/load";
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { readPng } from "./frame.ts";
-import { cutBand, FIGMA_LINK, loadPack, parseFigmaLink, pickFrame } from "./frames.ts";
-import { changesSince, diffSince, gate, runChecks } from "./gate.ts";
-import { api, need, output, post, readJson, slack, slug, type Ticket, writeJson } from "./lib.ts";
+import { cutBand, deviceBucket, fileUrl, loadPack, pickFrame } from "./frames.ts";
+import { fileSha256, gate, inspect, mergeBase, runChecks } from "./gate.ts";
+import {
+  api,
+  need,
+  output,
+  readJson,
+  slack,
+  slackDownload,
+  slug,
+  type Ticket,
+  writeJson,
+} from "./lib.ts";
 import { loadMessage } from "./load.ts";
 import { assemblePrompt, type Followup, type PromptTicket } from "./prompt.ts";
 import { measure } from "./shot.ts";
@@ -45,20 +55,42 @@ export function runAgentStep(o: {
     reportDir: o.reportDir,
     budgetUsd: o.target.budgets.per_job_usd,
     transcript: o.transcript,
+    buildEnv: o.area.build.env,
   });
 }
 
-export function gateStep(o: { area: Area; cwd: string; base: string; reportDir: string }) {
-  const result = gate(changesSince(o.cwd, o.base), o.area);
+// Hashes of every image the ticket came with, so the gate can refuse a fix that copies one in.
+export function inputHashes(reportDir: string) {
+  const files: string[] = [];
+  for (const dir of [join(reportDir, "images"), reportDir]) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir))
+      if (/\.(png|jpe?g|gif|webp)$/i.test(f)) files.push(join(dir, f));
+  }
+  return new Set(files.map((f) => fileSha256(readFileSync(f))));
+}
+
+export function gateStep(o: {
+  area: Area;
+  cwd: string;
+  base: string;
+  reportDir: string;
+  forbidden?: Set<string>;
+}) {
+  const { changes, patch } = inspect(o.cwd, mergeBase(o.cwd, o.base));
+  const result = gate(changes, o.area, {
+    patch,
+    forbidden: o.forbidden ?? inputHashes(o.reportDir),
+  });
   const failedChecks = result.ok ? runChecks(o.cwd, o.area.build.checks) : [];
   if (failedChecks.length) result.reasons.push(`checks failed: ${failedChecks.join(", ")}`);
   result.ok = result.ok && failedChecks.length === 0;
-  writeFileSync(join(o.reportDir, "diff.patch"), diffSince(o.cwd, o.base));
+  writeFileSync(join(o.reportDir, "diff.patch"), patch);
   writeFileSync(
     join(o.reportDir, "gate.json"),
     JSON.stringify({ ...result, failedChecks }, null, 2),
   );
-  return { gate: result, failedChecks };
+  return { gate: result, failedChecks, patch };
 }
 
 export function collect(reportDir: string) {
@@ -89,7 +121,6 @@ export function shotPairs(shots: string[], viewport: string | null) {
   }));
 }
 
-// The CI steps of the fix job, each with only its own secrets (see .github/workflows/ticket.yml).
 type Job = {
   mode: "fix" | "followup";
   ticket: Ticket;
@@ -102,6 +133,7 @@ type Job = {
 };
 
 // What the prepare job leaves in the Worker for the fix job: data and Slack file links, no bytes.
+// hashes lets publish refuse a patch that copies one of these files in.
 export type Inputs = {
   mode: Job["mode"];
   ticket: Ticket;
@@ -111,22 +143,37 @@ export type Inputs = {
   site_url: string;
   text: string;
   thread: Job["thread"];
-  files: { name: string; source: "slack" | "direct"; url: string }[];
+  files: { name: string; source: "slack"; url: string }[];
   images: number[];
   frame: { file: number; label: string; page: boolean; width: number } | null;
+  hashes: string[];
+};
+
+type ThreadMessage = {
+  user?: string;
+  bot_id?: string;
+  text?: string;
+  files?: {
+    id?: string;
+    mimetype?: string;
+    url_private_download?: string;
+    original_w?: number;
+    name?: string;
+  }[];
 };
 
 // The prepare job: its own VM, never runs the agent or the target's code, so it can hold the
-// Slack, Figma and API secrets. The fix job gets only what this stores.
-async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | null> {
+// Slack, Figma and API secrets. The fix job gets only what this stores. A blocked ticket is
+// marked failed with the reason, and the Worker posts it with a Retry button.
+export async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | null> {
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
   assertRunner(target);
   const area = target.areas.find((a) => a.id === ticket.area) ?? (target.areas[0] as Area);
   const mode = followupTs ? "followup" : "fix";
-  const say = (text: string) =>
-    ticket.channel && ticket.thread_ts ? post(ticket.channel, ticket.thread_ts, text) : null;
+  const fail = (error: string) =>
+    api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "failed", error } });
 
   if (mode === "fix") {
     if (ticket.state !== "queued") return null;
@@ -143,11 +190,7 @@ async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | 
       (!forced && s.spent_today >= s.per_day_usd && "today's budget is used up") ||
       (target.phase === "frozen" && "the site is archived");
     if (blocked) {
-      await api(`/tickets/${ticket.id}`, {
-        method: "PATCH",
-        body: { state: "failed", error: blocked },
-      });
-      await say(`Not starting a job: ${blocked}. A lead can press Fix it anyway.`);
+      await fail(blocked);
       return null;
     }
   } else if (ticket.state !== "pr_open" || !ticket.branch) {
@@ -163,85 +206,67 @@ async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | 
     same_cause?: string | null;
   };
   const files: Inputs["files"] = [];
-  const add = (f: Inputs["files"][number]) => files.push(f) - 1;
+  const add = (name: string, url: string) => files.push({ name, source: "slack", url }) - 1;
   // The ticket's own screenshots, then any from reports folded into it as duplicates.
   const also = (
     JSON.parse(ticket.also || "[]") as { files: { name: string; url: string }[] }[]
   ).flatMap((a) => a.files);
-  const images = [...(item.image_files ?? []), ...also]
-    .slice(0, 8)
-    .map((f) => add({ name: f.name, source: "slack", url: f.url }));
+  const images = [...(item.image_files ?? []), ...also].slice(0, 8).map((f) => add(f.name, f.url));
 
+  const { pack } = await loadPack(target, area);
+  const frameWidths = new Set([...pack.values()].map((f) => f.width));
+  const designers = new Set([...target.slack.leads, ...(area.design?.frame_pack.uploaders ?? [])]);
   const thread: Job["thread"] = [];
   let frame: Inputs["frame"] = null;
-  if (mode === "followup" && ticket.channel && ticket.thread_ts) {
-    const r = await slack<{
-      messages: {
-        user?: string;
-        bot_id?: string;
-        text?: string;
-        files?: {
-          mimetype?: string;
-          url_private_download?: string;
-          original_w?: number;
-          name?: string;
-        }[];
-      }[];
-    }>("conversations.replies", { channel: ticket.channel, ts: ticket.thread_ts, limit: 200 });
+  // The thread's text only goes to a follow-up; a designer's frame in it counts either way.
+  if (ticket.channel && ticket.thread_ts) {
+    const r = await slack<{ messages: ThreadMessage[] }>("conversations.replies", {
+      channel: ticket.channel,
+      ts: ticket.thread_ts,
+      limit: 200,
+    });
     for (const m of r.messages) {
       const author = m.bot_id
         ? "the bot"
         : target.slack.leads.includes(m.user ?? "")
           ? "lead"
           : "member";
-      thread.push({ author, text: m.text ?? "" });
-    }
-    // A frame a designer drops in the thread overrides the pack: an image, or a Figma link.
-    const latest = r.messages.filter((m) => !m.bot_id).at(-1);
-    const png = latest?.files?.find((f) => f.mimetype === "image/png" && f.url_private_download);
-    const figma = latest?.text?.match(FIGMA_LINK)?.[0];
-    if (png?.url_private_download) {
-      const n = add({
-        name: png.name ?? "frame.png",
-        source: "slack",
-        url: png.url_private_download,
-      });
-      frame = { file: n, label: "frame from the thread", page: false, width: png.original_w ?? 0 };
-    } else if (figma && process.env.FIGMA_TOKEN) {
-      const link = parseFigmaLink(figma);
-      if (link?.node) {
-        const res = await fetch(
-          `https://api.figma.com/v1/images/${link.file}?ids=${encodeURIComponent(link.node)}&format=png&scale=1`,
-          { headers: { "x-figma-token": process.env.FIGMA_TOKEN } },
-        );
-        const url = res.ok
-          ? ((await res.json()) as { images: Record<string, string> }).images[link.node]
-          : null;
-        // Figma's render URL is a short-lived signed link, so the fix job can fetch it directly.
-        if (url)
+      if (mode === "followup") thread.push({ author, text: m.text ?? "" });
+      if (mode !== "followup" && !designers.has(m.user ?? "")) continue;
+      for (const f of m.files ?? []) {
+        if (m.bot_id || f.mimetype !== "image/png" || !f.url_private_download) continue;
+        // A frame only when a lead or designer posted it at a frame's width; otherwise it's a screenshot.
+        // With no pack to compare against, a designer's PNG is taken as the frame.
+        const isFrame =
+          designers.has(m.user ?? "") && (!frameWidths.size || frameWidths.has(f.original_w ?? 0));
+        if (!isFrame && mode !== "followup") continue;
+        const n = add(f.name ?? "image.png", f.url_private_download);
+        if (isFrame)
           frame = {
-            file: add({ name: "figma.png", source: "direct", url }),
-            label: "frame from the Figma link",
+            file: n,
+            label: "frame from the thread",
             page: false,
-            width: 0,
+            width: f.original_w ?? 0,
           };
+        else images.push(n);
       }
     }
   }
   if (!frame && ticket.section) {
-    const { pack } = await loadPack(target, area);
     const section = ticket.section.split(", ")[0] as string;
-    const picked = pickFrame(
-      pack,
-      section,
-      ticket.device === "phone" ? "phone" : "desktop",
-      item.state,
-    );
-    if (picked?.file.url) {
-      const n = add({ name: picked.file.name, source: "slack", url: picked.file.url });
-      frame = { file: n, label: picked.label, page: picked.page, width: picked.file.width };
-    }
+    const picked = pickFrame(pack, section, deviceBucket(ticket.device), item.state);
+    const url = picked && (await fileUrl(picked.file));
+    if (picked && url)
+      frame = {
+        file: add(picked.file.name, url),
+        label: picked.label,
+        page: picked.page,
+        width: picked.file.width,
+      };
   }
+
+  const hashes: string[] = [];
+  for (const f of files) hashes.push(fileSha256(await slackDownload(f.url)));
 
   const branch =
     ticket.branch ??
@@ -260,12 +285,14 @@ async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | 
     files,
     images,
     frame,
+    hashes,
   };
   await api(`/tickets/${ticket.id}/inputs`, { method: "PUT", body: inputs });
   return inputs;
 }
 
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
+const grantAuth = () => ({ authorization: `Bearer ${readFileSync(grantFile(), "utf8").trim()}` });
 
 // The fix job, which holds no secrets: trade the run's OIDC token for this ticket's grant, then
 // pull the inputs and files through the Worker and cut the frame's band locally.
@@ -285,17 +312,13 @@ async function fetchInputs(ticketId: string, dir: string) {
   const { token } = (await ex.json()) as { token: string };
   writeFileSync(grantFile(), token, { mode: 0o600 });
 
-  const auth = { authorization: `Bearer ${token}` };
-  const { inputs } = (await (await fetch(`${worker}/grant/inputs`, { headers: auth })).json()) as {
-    inputs: Inputs;
-  };
+  const { inputs } = (await (
+    await fetch(`${worker}/grant/inputs`, { headers: grantAuth() })
+  ).json()) as { inputs: Inputs };
   mkdirSync(join(dir, "images"), { recursive: true });
   const paths: string[] = [];
   for (const [n, f] of inputs.files.entries()) {
-    const res =
-      f.source === "slack"
-        ? await fetch(`${worker}/grant/files/${n}`, { headers: auth })
-        : await fetch(f.url);
+    const res = await fetch(`${worker}/grant/files/${n}`, { headers: grantAuth() });
     const path = join(dir, "images", `${n}-${basename(f.name).replace(/[^\w.-]/g, "_")}`);
     if (res.ok) writeFileSync(path, Buffer.from(await res.arrayBuffer()));
     paths.push(res.ok ? path : "");
@@ -304,12 +327,9 @@ async function fetchInputs(ticketId: string, dir: string) {
   const fp = inputs.frame ? paths[inputs.frame.file] : "";
   if (inputs.frame && fp) {
     const width = inputs.frame.width || readPng(fp).width;
+    const section = (inputs.ticket.section ?? "").split(", ")[0];
     const bounds = inputs.frame.page
-      ? await measure({
-          url: inputs.site_url,
-          viewport: { width, height: 900 },
-          section: (inputs.ticket.section ?? "").split(", ")[0],
-        })
+      ? await measure({ url: inputs.site_url, viewport: { width, height: 900 }, section })
       : null;
     cutBand(fp, inputs.frame.page, bounds?.found ? bounds : null, join(dir, "frame.png"));
     frame = { path: join(dir, "frame.png"), width, label: inputs.frame.label };
@@ -341,10 +361,9 @@ const toPrompt = (j: Job): PromptTicket => ({
 });
 
 // Screenshots go to the ticket thread through the Worker's relay, since this VM has no Slack token.
-async function send(dir: string, job: Job) {
-  const token = readFileSync(grantFile(), "utf8").trim();
+async function sendShots(dir: string, job: Job) {
   const url = need("WORKER_URL");
-  const { shots, summary } = collect(dir);
+  const { shots } = collect(dir);
   const [main] = shotPairs(shots, job.ticket.viewport);
   const set = [
     ...(job.frame ? [{ path: job.frame.path, title: `Design (${job.frame.label})` }] : []),
@@ -354,32 +373,52 @@ async function send(dir: string, job: Job) {
   const files: { id: string; title: string }[] = [];
   for (const f of set) {
     const body = readFileSync(f.path);
-    const res = await fetch(
-      `${url}/grant/upload/file?name=${encodeURIComponent(basename(f.path))}`,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "image/png",
-          "content-length": String(body.length),
-        },
-        body,
+    const res = await fetch(`${url}/grant/upload/file`, {
+      method: "POST",
+      headers: {
+        ...grantAuth(),
+        "content-type": "image/png",
+        "content-length": String(body.length),
       },
-    );
+      body,
+    });
     if (res.ok)
       files.push({ id: ((await res.json()) as { file_id: string }).file_id, title: f.title });
   }
-  if (files.length) {
-    await fetch(`${url}/grant/upload/complete`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        files,
-        comment: `${job.frame ? "Design / " : ""}Before / After at ${main?.size ?? "the report's size"}`,
-      }),
-    });
-  }
-  return summary;
+  if (!files.length) return;
+  await fetch(`${url}/grant/upload/complete`, {
+    method: "POST",
+    headers: { ...grantAuth(), "content-type": "application/json" },
+    body: JSON.stringify({
+      files,
+      comment: `${job.frame ? "Design / " : ""}Before / After at ${main?.size ?? "the report's size"}`,
+    }),
+  });
+}
+
+// The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
+export function fixResult(dir: string) {
+  const agent = existsSync(join(dir, "agent.json"))
+    ? readJson<{ ok: boolean; error: string | null }>(join(dir, "agent.json"))
+    : { ok: false, error: "the agent didn't run" };
+  const gate = existsSync(join(dir, "gate.json"))
+    ? readJson<{ ok: boolean; reasons: string[] }>(join(dir, "gate.json"))
+    : { ok: false, reasons: ["the gate didn't run"] };
+  const patch = existsSync(join(dir, "change.patch"))
+    ? readFileSync(join(dir, "change.patch"), "utf8")
+    : "";
+  const result = {
+    patch,
+    summary: collect(dir).summary.slice(0, 1500),
+    agent_ok: agent.ok,
+    agent_error: agent.error,
+    gate_ok: gate.ok,
+    gate_reasons: gate.reasons,
+  };
+  // The Worker takes up to 256 KB; a patch near that is far past the 64 KB gate anyway.
+  return JSON.stringify(result).length < 250_000
+    ? result
+    : { ...result, patch: "", gate_ok: false, gate_reasons: ["the patch is too big"] };
 }
 
 if (import.meta.main) {
@@ -395,10 +434,12 @@ if (import.meta.main) {
     });
     output("go", inputs ? "true" : "false");
     if (inputs) {
+      const area = getTarget(inputs.ticket.target).areas.find((x) => x.id === inputs.ticket.area);
       output("repo", inputs.repo);
       output("repo_name", inputs.repo.split("/")[1] as string);
       output("ref", inputs.mode === "followup" ? inputs.branch : inputs.base);
       output("base", inputs.base);
+      output("build_env", area?.build.env ?? "");
     }
   } else if (cmd === "fetch" && a && b) {
     const job = await fetchInputs(a, b);
@@ -414,7 +455,7 @@ if (import.meta.main) {
       const cwd = b as string;
       const followup =
         job.mode === "followup"
-          ? { thread: job.thread, diff: diffSince(cwd, `origin/${job.base}`) }
+          ? { thread: job.thread, diff: inspect(cwd, mergeBase(cwd, `origin/${job.base}`)).patch }
           : undefined;
       const run = await runAgentStep({
         target,
@@ -435,46 +476,19 @@ if (import.meta.main) {
       // Only this run's change; a follow-up's earlier commits are already on the branch.
       writeFileSync(
         join(dir, "change.patch"),
-        execFileSync("git", ["diff", "--binary", "HEAD"], { cwd, encoding: "utf8" }),
+        execFileSync("git", ["diff", "--cached", "--binary", "HEAD"], { cwd, encoding: "utf8" }),
       );
       console.log(
         `gate ${gate.ok ? "passed" : "failed"}: ${gate.files} files, ${gate.lines} lines`,
       );
     } else {
-      const summary = await send(dir, job).catch(() => collect(dir).summary);
-      const agent = existsSync(join(dir, "agent.json"))
-        ? readJson<{ ok: boolean; error: string | null; cost: number }>(join(dir, "agent.json"))
-        : { ok: false, error: "agent didn't run", cost: 0 };
-      const gate = existsSync(join(dir, "gate.json"))
-        ? readJson<{ ok: boolean; reasons: string[] }>(join(dir, "gate.json"))
-        : { ok: false, reasons: ["the gate didn't run"] };
-      const patch = existsSync(join(dir, "change.patch"))
-        ? readFileSync(join(dir, "change.patch"), "utf8")
-        : "";
-      const result = {
-        patch,
-        summary: summary.slice(0, 1500),
-        agent_ok: agent.ok,
-        agent_error: agent.error,
-        cost: agent.cost,
-        gate_ok: gate.ok,
-        gate_reasons: gate.reasons,
-      };
-      const encoded = Buffer.from(JSON.stringify(result)).toString("base64");
-      // Job outputs cap at 1 MB; a patch that big is far past max_diff anyway.
-      output(
-        "result",
-        encoded.length < 900_000
-          ? encoded
-          : Buffer.from(
-              JSON.stringify({
-                ...result,
-                patch: "",
-                gate_ok: false,
-                gate_reasons: ["the patch is too big"],
-              }),
-            ).toString("base64"),
-      );
+      await sendShots(dir, job).catch(() => null);
+      const res = await fetch(`${need("WORKER_URL")}/grant/result`, {
+        method: "PUT",
+        headers: { ...grantAuth(), "content-type": "application/json" },
+        body: JSON.stringify(fixResult(dir)),
+      });
+      if (!res.ok) throw new Error(`result ${res.status}`);
     }
   } else {
     console.error(
