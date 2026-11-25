@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { siteUrl } from "@nwplus/hotfix-targets/helpers";
@@ -15,49 +16,63 @@ export type PackFile = {
   height: number;
   path?: string;
   url?: string;
+  id?: string;
 };
+export type Bucket = "phone" | "tablet" | "desktop";
 
 const STATE_WORDS = /hover|expanded|open|state|active|pressed|selected|clicked/i;
+// Frames this big are a mistake or an attack; skipped before they're downloaded or decoded.
+const MAX_PIXELS = 40_000_000;
 
-// desktop-page, phone-page, or a state like navbar-hover-desktop. Club handoff pages hold one
-// tall frame per device; state frames are small and named after what they show.
+export const bucketFor = (width: number): Bucket =>
+  width <= 600 ? "phone" : width < 1200 ? "tablet" : "desktop";
+export const deviceBucket = (device: string | null | undefined): Bucket =>
+  device === "phone" ? "phone" : device === "tablet" ? "tablet" : "desktop";
+
+// desktop-page, phone-page, tablet-page, or a state like navbar-hover-desktop. Club handoff pages
+// hold one tall frame per device; state frames are small and named after what they show.
 export function labelFor(name: string, width: number, height: number) {
-  const device = width <= 600 ? "phone" : "desktop";
+  const device = bucketFor(width);
   const base = name.replace(/\.png$/i, "");
   if (height >= 2.5 * width && !STATE_WORDS.test(base)) return `${device}-page`;
-  const words = slug(base.replace(/\b(desktop|mobile|phone|iphone[\s\d-]*|web)\b/gi, ""), 40);
+  const words = slug(
+    base.replace(/\b(desktop|mobile|phone|tablet|ipad|iphone[\s\d-]*|web)\b/gi, ""),
+    40,
+  );
   return `${words}-${device}`;
 }
 
+// The newest file per name, then the newest per label. An override names a file's label outright.
 export function indexPack(files: PackFile[], overrides: Record<string, string> = {}) {
+  const byName = new Map<string, PackFile>();
+  for (const f of [...files].sort((a, b) => a.created - b.created)) byName.set(f.name, f);
   const pack = new Map<string, PackFile>();
-  for (const f of [...files].sort((a, b) => a.created - b.created)) {
+  for (const f of [...byName.values()].sort((a, b) => a.created - b.created)) {
     pack.set(overrides[f.name] ?? labelFor(f.name, f.width, f.height), f);
   }
   return pack;
 }
 
-// Which frame answers a report: a state frame for hover or expanded reports, else the page.
+// Which frame answers a report: a state frame for hover or expanded reports, a frame exported for
+// just that section, else the device's page.
 export function pickFrame(
   pack: Map<string, PackFile>,
   section: string,
-  device: string,
+  bucket: Bucket,
   state?: string | null,
 ) {
-  const d = device === "phone" ? "phone" : "desktop";
   if (state) {
     const s = slug(state);
     for (const [label, f] of pack) {
-      if (label.endsWith(`-${d}`) && label.includes(slug(section)) && label.includes(s)) {
+      if (label.endsWith(`-${bucket}`) && label.includes(slug(section)) && label.includes(s)) {
         return { label, file: f, page: false };
       }
     }
   }
-  // A frame exported for just this section (named after it) beats cropping the page.
-  const own = pack.get(`${slug(section)}-${d}`);
-  if (own) return { label: `${slug(section)}-${d}`, file: own, page: false };
-  const page = pack.get(`${d}-page`);
-  return page ? { label: `${d}-page`, file: page, page: true } : null;
+  const own = pack.get(`${slug(section)}-${bucket}`);
+  if (own) return { label: `${slug(section)}-${bucket}`, file: own, page: false };
+  const page = pack.get(`${bucket}-page`);
+  return page ? { label: `${bucket}-page`, file: page, page: true } : null;
 }
 
 export type FigmaLink = { file: string; node: string | null };
@@ -79,23 +94,19 @@ export function parseFigmaLink(url: string): FigmaLink | null {
   return { file: m[2] ?? (m[1] as string), node: node ? node.replace(/-/g, ":") : null };
 }
 
-export const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\/[^\s>|]+/g;
-
 type FigmaState = {
   rendered_version?: string;
   checked_at?: number;
   frames?: { id: string; name: string }[];
 };
-export type Store = {
-  get(): Promise<FigmaState | null>;
-  put(s: FigmaState): Promise<void>;
-};
+export type Store = { get(): Promise<FigmaState | null>; put(s: FigmaState): Promise<void> };
 export type Publish = (files: { name: string; data: Buffer }[], note: string) => Promise<void>;
 
 const HOUR = 3_600_000;
 
 // The whole pack is one nodes call and one images call. File meta is Tier 3, so change checks
 // don't touch the monthly Tier 1 cap, and an unchanged file costs no Tier 1 call at all.
+// A 429 waits out Retry-After (up to a minute) and tries twice more before giving up.
 export async function refresh(opts: {
   token: string;
   file: string;
@@ -105,19 +116,25 @@ export async function refresh(opts: {
   force?: boolean;
   fetcher?: typeof fetch;
   now?: number;
+  sleep?: (ms: number) => Promise<void>;
 }) {
   const f = opts.fetcher ?? fetch;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now();
   const state = (await opts.store.get()) ?? {};
   if (!opts.force && state.checked_at !== undefined && now - state.checked_at < HOUR)
     return { status: "checked-recently" as const };
 
   const figma = async <T>(path: string) => {
-    const res = await f(`https://api.figma.com/v1${path}`, {
-      headers: { "x-figma-token": opts.token },
-    });
-    if (!res.ok) throw new Error(res.status === 429 ? "figma rate limit" : `figma ${res.status}`);
-    return (await res.json()) as T;
+    for (let attempt = 0; ; attempt++) {
+      const res = await f(`https://api.figma.com/v1${path}`, {
+        headers: { "x-figma-token": opts.token },
+      });
+      if (res.ok) return (await res.json()) as T;
+      if (res.status !== 429 || attempt >= 2)
+        throw new Error(res.status === 429 ? "figma rate limit" : `figma ${res.status}`);
+      await sleep(Math.min(Number(res.headers.get("retry-after")) || 30, 60) * 1000);
+    }
   };
 
   try {
@@ -162,7 +179,9 @@ export async function refresh(opts: {
 }
 
 type SlackFile = {
+  id?: string;
   name: string;
+  user?: string;
   created: number;
   original_w?: number;
   original_h?: number;
@@ -170,8 +189,14 @@ type SlackFile = {
   mimetype?: string;
 };
 
-// The pack lives in one pinned Slack thread; the newest file with a name wins.
-export async function slackPack(channel: string, thread: string): Promise<PackFile[]> {
+// The pack lives in one pinned Slack thread. Only the bot's uploads and the listed designers' count.
+export async function slackPack(
+  channel: string,
+  thread: string,
+  uploaders: string[],
+): Promise<PackFile[]> {
+  const { user_id } = await slack<{ user_id: string }>("auth.test", {});
+  const allowed = new Set([user_id, ...uploaders]);
   const res = await slack<{ messages: { files?: SlackFile[] }[] }>("conversations.replies", {
     channel,
     ts: thread,
@@ -179,8 +204,13 @@ export async function slackPack(channel: string, thread: string): Promise<PackFi
   });
   return res.messages.flatMap((m) =>
     (m.files ?? [])
-      .filter((x) => x.mimetype === "image/png" && x.original_w && x.original_h)
+      .filter(
+        (x) =>
+          x.mimetype === "image/png" && x.original_w && x.original_h && allowed.has(x.user ?? ""),
+      )
+      .filter((x) => (x.original_w as number) * (x.original_h as number) <= MAX_PIXELS)
       .map((x) => ({
+        id: x.id,
         name: x.name,
         created: x.created,
         width: x.original_w as number,
@@ -200,11 +230,28 @@ export function dirPack(dir: string): PackFile[] {
     });
 }
 
+// A file just uploaded has an id but no download link yet in what the bot built from the upload.
+export async function fileUrl(f: PackFile) {
+  if (f.url) return f.url;
+  if (!f.id) return null;
+  const { file } = await slack<{ file: { url_private_download?: string } }>("files.info", {
+    file: f.id,
+  });
+  return file.url_private_download ?? null;
+}
+
 export async function fetchFrame(f: PackFile, out: string) {
   if (f.path) writeFileSync(out, PNG.sync.write(readPng(f.path)));
-  else if (f.url) writeFileSync(out, await slackDownload(f.url));
+  else {
+    const url = await fileUrl(f);
+    if (!url) throw new Error(`no download link for ${f.name}`);
+    writeFileSync(out, await slackDownload(url));
+  }
   return out;
 }
+
+// A PNG's size from its header, without decoding it.
+export const pngSize = (b: Buffer) => ({ width: b.readUInt32BE(16), height: b.readUInt32BE(20) });
 
 export function packConfig(target: Target, area: Area) {
   const design = area.design;
@@ -216,46 +263,12 @@ export function packConfig(target: Target, area: Area) {
     channel: channel ?? "",
     thread: thread ?? "",
     labels: design?.frame_pack.labels ?? {},
-    figma: design?.figma,
+    uploaders: design?.frame_pack.uploaders ?? [],
+    figma: design?.figma && !design.figma.file.endsWith("TBD") ? design.figma : null,
   };
 }
 
-// Bring the pack up to date when it can (token set, file changed), then load it.
-export async function loadPack(
-  target: Target,
-  area: Area,
-  opts: { force?: boolean; dir?: string } = {},
-) {
-  if (opts.dir)
-    return { pack: indexPack(dirPack(opts.dir), area.design?.frame_pack.labels), stale: null };
-  const cfg = packConfig(target, area);
-  if (!cfg.ready) return { pack: new Map<string, PackFile>(), stale: null };
-  let stale: string | null = null;
-  const token = process.env.FIGMA_TOKEN;
-  if (token && cfg.figma && !cfg.figma.file.endsWith("TBD")) {
-    const key = `figma:${target.id}:${area.id}`;
-    const r = await refresh({
-      token,
-      file: cfg.figma.file,
-      page: cfg.figma.page,
-      force: opts.force,
-      store: {
-        get: () => api<FigmaState>(`/settings/${key}`),
-        put: (s) => api(`/settings/${key}`, { method: "PUT", body: s }),
-      },
-      publish: async (files, note) => {
-        const tmp = process.env.RUNNER_TEMP ?? "/tmp";
-        const paths = files.map((x) => {
-          const p = join(tmp, x.name.replace(/[/\\]/g, "-"));
-          writeFileSync(p, x.data);
-          return { path: p, title: x.name.replace(/\.png$/, "") };
-        });
-        await slackUpload(cfg.channel, cfg.thread, paths, note);
-      },
-    });
-    if (r.status === "stale") stale = r.error;
-  }
-  const pack = indexPack(await slackPack(cfg.channel, cfg.thread), cfg.labels);
+async function saveLabels(target: Target, pack: Map<string, PackFile>) {
   const labels = Object.fromEntries(
     [...pack].map(([l, f]) => [l, { name: f.name, width: f.width, height: f.height }]),
   );
@@ -263,7 +276,63 @@ export async function loadPack(
     method: "PUT",
     body: { refreshed_at: new Date().toISOString(), labels },
   });
-  return { pack, stale };
+}
+
+// The pack as it is in Slack (or a local folder). Never calls Figma: only frames.yml renders.
+export async function loadPack(target: Target, area: Area, opts: { dir?: string } = {}) {
+  if (opts.dir) return { pack: indexPack(dirPack(opts.dir), area.design?.frame_pack.labels) };
+  const cfg = packConfig(target, area);
+  if (!cfg.ready) return { pack: new Map<string, PackFile>() };
+  return { pack: indexPack(await slackPack(cfg.channel, cfg.thread, cfg.uploaders), cfg.labels) };
+}
+
+// frames.yml: render from Figma when the file changed (or forced), under the Worker's lease so two
+// renders can't overlap, then post the PNGs in the pinned thread and index what was just uploaded.
+export async function refreshPack(target: Target, area: Area, force: boolean) {
+  const cfg = packConfig(target, area);
+  const token = process.env.FIGMA_TOKEN;
+  if (!cfg.ready) return { pack: new Map<string, PackFile>(), stale: null as string | null };
+  const current = await slackPack(cfg.channel, cfg.thread, cfg.uploaders);
+  if (!token || !cfg.figma) return { pack: indexPack(current, cfg.labels), stale: null };
+  const lease = `figma-render:${target.id}`;
+  try {
+    await api(`/leases/${lease}`, { method: "POST", body: { seconds: 900 } });
+  } catch {
+    return { pack: indexPack(current, cfg.labels), stale: "another refresh is running" };
+  }
+  const uploaded: PackFile[] = [];
+  try {
+    const key = `figma:${target.id}:${area.id}`;
+    const r = await refresh({
+      token,
+      file: cfg.figma.file,
+      page: cfg.figma.page,
+      force,
+      store: {
+        get: () => api<FigmaState>(`/settings/${key}`),
+        put: (s) => api(`/settings/${key}`, { method: "PUT", body: s }),
+      },
+      publish: async (files, note) => {
+        const dir = mkdtempSync(join(tmpdir(), "frames-"));
+        const paths = files.map((x, i) => {
+          const path = join(dir, `${i}.png`);
+          writeFileSync(path, x.data);
+          return { path, title: x.name.replace(/\.png$/, ""), name: x.name };
+        });
+        const ids = await slackUpload(cfg.channel, cfg.thread, paths, note);
+        const at = Date.now() / 1000;
+        ids.forEach((u, i) => {
+          const f = files[i];
+          if (f) uploaded.push({ id: u.id, name: f.name, created: at, ...pngSize(f.data) });
+        });
+      },
+    });
+    const pack = indexPack([...current, ...uploaded], cfg.labels);
+    await saveLabels(target, pack);
+    return { pack, stale: r.status === "stale" ? r.error : null };
+  } finally {
+    await api(`/leases/${lease}`, { method: "DELETE" }).catch(() => null);
+  }
 }
 
 // The section's band of a page frame, or a state frame as is. Writes out and returns its width.
@@ -297,9 +366,9 @@ export async function frameFor(
   siteUrl: string,
   out: string,
 ): Promise<{ frame: Frame | null; reason: string }> {
-  const device = item.device === "phone" ? "phone" : "desktop";
-  const picked = pickFrame(pack, item.section, device, item.state);
-  if (!picked) return { frame: null, reason: `no ${device} frame for ${item.section}` };
+  const bucket = deviceBucket(item.device);
+  const picked = pickFrame(pack, item.section, bucket, item.state);
+  if (!picked) return { frame: null, reason: `no ${bucket} frame for ${item.section}` };
   const full = await fetchFrame(picked.file, out.replace(/\.png$/, "-full.png"));
   const bounds = picked.page
     ? await measure({
@@ -314,13 +383,13 @@ export async function frameFor(
   return { frame: { label: picked.label, path: out, width: cut.width }, reason: picked.label };
 }
 
-// ensure <dir>: frames for the triaged items that can use one. refresh <target> [--force]: /hotfix frames refresh.
+// ensure <dir>: frames for the triaged items that can use one. refresh <target> [--force]: frames.yml.
 if (import.meta.main) {
   const [cmd, arg, flag] = process.argv.slice(2);
   if (cmd === "refresh" && arg) {
     const target = getTarget(arg);
     for (const area of target.areas) {
-      const { pack, stale } = await loadPack(target, area, { force: flag === "--force" });
+      const { pack, stale } = await refreshPack(target, area, flag === "--force");
       const cfg = packConfig(target, area);
       if (stale && cfg.ready) {
         await slack("chat.postMessage", {
@@ -329,7 +398,7 @@ if (import.meta.main) {
           text: `Couldn't refresh from Figma (${stale}), so the pack may be stale. A designer can paste the frames here as 1x PNGs.`,
         });
       }
-      console.log(`${area.id}: ${pack.size} frames${stale ? `, stale: ${stale}` : ""}`);
+      console.log(`${area.id}: ${pack.size} frames${stale ? ", stale" : ""}`);
     }
   } else if (cmd === "ensure" && arg) {
     if (!existsSync(join(arg, "items.json"))) process.exit(0);
@@ -344,19 +413,27 @@ if (import.meta.main) {
         state: string | null;
       }[];
     }>(join(arg, "items.json"));
-    const out: Record<number, { frame: Frame | null; reason: string; stale: string | null }> = {};
-    const packs = new Map<string, Awaited<ReturnType<typeof loadPack>>>();
+    const out: Record<number, { frame: Frame | null; reason: string }> = {};
+    const packs = new Map<string, Map<string, PackFile>>();
+    let wantsRefresh = false;
     for (const [n, it] of items.entries()) {
       if (it.kind !== "design" && it.kind !== "site-bug") continue;
       const area = target.areas.find((a) => a.id === it.area) ?? target.areas[0];
       if (!area) continue;
-      if (!packs.has(area.id)) packs.set(area.id, await loadPack(target, area));
-      const { pack, stale } = packs.get(area.id) as Awaited<ReturnType<typeof loadPack>>;
-      out[n] = {
-        ...(await frameFor(pack, it, siteUrl(target, area), join(arg, `frame-${n}.png`))),
-        stale,
-      };
+      if (!packs.has(area.id)) packs.set(area.id, (await loadPack(target, area)).pack);
+      if (it.kind === "design" && packConfig(target, area).figma) wantsRefresh = true;
+      out[n] = await frameFor(
+        packs.get(area.id) as Map<string, PackFile>,
+        it,
+        siteUrl(target, area),
+        join(arg, `frame-${n}.png`),
+      );
     }
+    // The Worker starts at most one frames.yml an hour, which renders only if the Figma file changed.
+    if (wantsRefresh)
+      await api("/frames/refresh", { method: "POST", body: { target: target.id } }).catch(
+        () => null,
+      );
     writeJson(join(arg, "frames.json"), out);
   } else {
     console.error("usage: frames.ts ensure <dir> | refresh <target> [--force]");
