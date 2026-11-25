@@ -138,3 +138,11 @@ Remove their id from `PLAN_OWNERS` and redeploy the Worker, then delete their `c
 ### What a run on a plan uses
 
 The presser's own plan limits, and the ticket records whose plan ran it. Several runs can use the same plan at once; all fix jobs on a target, API and plan alike, are still held to 3 at a time. If a plan runs out of usage mid-run, the ticket thread says so (with the reset time when Claude Code gives one) and the ticket waits with the buttons again, so the same lead can press later or someone else can use their own plan. The dollar caps don't apply; the turn and time limits do. Claude Code talks to Anthropic directly with the token, never through the Worker. On that VM, the agent and the target's build run as a separate user with no sudo, and its traffic is limited to the hosts in the target file's `egress` list plus Anthropic, the Worker, npm, GitHub and the site's own URLs.
+
+### What the sandbox does and doesn't stop
+
+It stops the agent and the site's build from using sudo, from reading other processes (so they can't pull the token out of the runner's memory), and from sending data to any server that isn't on the allowlist.
+
+It doesn't stop a report written to target the bot from getting the agent to leak the token through the hosts that have to stay open. Anthropic's API is one: it accepts any account's key, so a key planted in the report plus the Files API is a way to send the token to someone else's account. The Firebase and Fonts hosts are another, because they sit on Google's shared API front ends, the same IPs that serve many other Google services. DNS lookups are a third.
+
+So read the report before you press, and rotate your token after launch week, or straight away if a report looks crafted (instructions aimed at the bot, odd links, a key pasted in). The API path keeps no credential on the VM at all, which is why it stays the default.
