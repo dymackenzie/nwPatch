@@ -448,8 +448,10 @@ async function sendShots(dir: string, job: Job) {
 // The hand-off to publish goes through the Worker (never a job output, which shows in public logs).
 export function fixResult(dir: string) {
   const agent = existsSync(join(dir, "agent.json"))
-    ? readJson<{ ok: boolean; error: string | null }>(join(dir, "agent.json"))
-    : { ok: false, error: "the agent didn't run" };
+    ? readJson<{ ok: boolean; error: string | null; limit?: { resets: string | null } | null }>(
+        join(dir, "agent.json"),
+      )
+    : { ok: false, error: "the agent didn't run", limit: null };
   const gate = existsSync(join(dir, "gate.json"))
     ? readJson<{ ok: boolean; reasons: string[] }>(join(dir, "gate.json"))
     : { ok: false, reasons: ["the gate didn't run"] };
@@ -461,6 +463,7 @@ export function fixResult(dir: string) {
     summary: collect(dir).summary.slice(0, 1500),
     agent_ok: agent.ok,
     agent_error: agent.error,
+    agent_limit: agent.limit ?? null,
     gate_ok: gate.ok,
     gate_reasons: gate.reasons,
   };

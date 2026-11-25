@@ -70,7 +70,24 @@ export function agentEnv(
   return env;
 }
 
-export type AgentRun = { ok: boolean; cost: number; turns: number; error: string | null };
+export type AgentRun = {
+  ok: boolean;
+  cost: number;
+  turns: number;
+  error: string | null;
+  // Set when a Claude plan ran out of usage mid-run; resets is the reset time when it said one.
+  limit?: { resets: string | null } | null;
+};
+
+// Claude Code's own words for a plan out of usage, e.g. "Claude AI usage limit reached|1764612000"
+// or "You've hit your limit · resets 3pm (America/Vancouver)".
+export function usageLimit(text: string): { resets: string | null } | null {
+  if (!/usage limit|hit your (?:usage )?limit|limit reached|out of (?:extra )?usage/i.test(text))
+    return null;
+  const epoch = text.match(/limit reached\|(\d{10})/i)?.[1];
+  if (epoch) return { resets: `epoch:${epoch}` };
+  return { resets: text.match(/resets?\s+(?:at\s+)?([^.\n"\\]{1,60})/i)?.[1]?.trim() ?? null };
+}
 
 export async function runAgent(o: {
   prompt: string;
@@ -116,11 +133,14 @@ export async function runAgent(o: {
       env: agentEnv(process.env, undefined, o.buildEnv),
     });
   } catch (e) {
+    const text = `${(e as { stdout?: string }).stdout ?? ""} ${e instanceof Error ? e.message : ""}`;
+    const limit = process.env.HOTFIX_AUTH === "subscription" ? usageLimit(text) : null;
     return {
       ok: false,
       cost: 0,
       turns: 0,
-      error: e instanceof Error ? e.message.slice(0, 200) : "agent failed",
+      error: limit ? "usage limit" : e instanceof Error ? e.message.slice(0, 200) : "agent failed",
+      limit,
     };
   }
   // The transcript stays in a file that is never uploaded or printed.
@@ -130,7 +150,13 @@ export async function runAgent(o: {
     subtype?: string;
     total_cost_usd?: number;
     num_turns?: number;
+    result?: string;
   };
+  const limit =
+    r.is_error && process.env.HOTFIX_AUTH === "subscription"
+      ? usageLimit(String(r.result ?? ""))
+      : null;
+  if (limit) return { ok: false, cost: 0, turns: r.num_turns ?? 0, error: "usage limit", limit };
   return {
     ok: !r.is_error && r.subtype === "success",
     cost: r.total_cost_usd ?? 0,

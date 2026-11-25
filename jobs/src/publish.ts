@@ -8,7 +8,8 @@ import { slackText } from "@nwplus/hotfix-targets/shared";
 import { z } from "zod";
 import type { Inputs } from "./fix.ts";
 import { type GateResult, gate, inspect, mergeBase } from "./gate.ts";
-import { api, apiText, github, need, post, react, type Ticket } from "./lib.ts";
+import { api, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
+import { planButton } from "./report.ts";
 
 // What the fix job hands over through the Worker. It comes from the VM the agent ran on, so it's
 // untrusted: validated here, gated again below, and its text filtered before it goes anywhere.
@@ -17,6 +18,10 @@ const resultSchema = z.object({
   summary: z.string().max(1500),
   agent_ok: z.boolean(),
   agent_error: z.string().max(300).nullable(),
+  agent_limit: z
+    .object({ resets: z.string().max(100).nullable() })
+    .nullable()
+    .optional(),
   gate_ok: z.boolean(),
   gate_reasons: z.array(z.string().max(300)).max(30),
 });
@@ -85,6 +90,52 @@ export async function identity() {
   return { name: me.login, email: `${me.id}+${me.login}@users.noreply.github.com` };
 }
 
+// "resets" from the run: an epoch Slack shows in each reader's own time zone, or the words Claude
+// Code used (untrusted, so escaped).
+export function resetText(resets: string | null) {
+  const epoch = resets?.match(/^epoch:(\d{10})$/)?.[1];
+  if (epoch) return ` It resets <!date^${epoch}^{date_short_pretty} at {time}|later>.`;
+  return resets ? ` It resets ${slackText(resets)}.` : "";
+}
+
+// A plan out of usage isn't a failure: the ticket waits again with the buttons, so the same lead
+// can press later or someone else can use their own plan.
+async function planLimit(t: Ticket, followup: boolean, resets: string | null) {
+  await api(`/tickets/${t.id}`, {
+    method: "PATCH",
+    body: { state: followup ? "pr_open" : "routed", error: "usage limit" },
+  });
+  if (!t.channel || !t.thread_ts) return;
+  const { user } = t.plan_owner
+    ? await slack<{ user: { real_name?: string; profile?: { display_name?: string } } }>(
+        "users.info",
+        { user: t.plan_owner },
+      )
+    : { user: {} as { real_name?: string; profile?: { display_name?: string } } };
+  const name = slackText(user.profile?.display_name || user.real_name || "Someone");
+  const text = `${name}'s Claude plan hit its usage limit.${resetText(resets)} Press again later, or use your own plan.`;
+  const again = followup
+    ? [
+        button(
+          "Run the follow-up with my Claude plan",
+          "followup_subscription",
+          `${t.id}|${t.thread_ts}`,
+        ),
+      ]
+    : [planButton(t.id), button("Fix it anyway", "fix_anyway", t.id)];
+  await post(t.channel, t.thread_ts, text, [
+    { type: "section", text: { type: "mrkdwn", text } },
+    { type: "actions", elements: again },
+  ]);
+}
+
+const button = (text: string, action_id: string, value: string) => ({
+  type: "button",
+  text: { type: "plain_text", text },
+  action_id,
+  value,
+});
+
 export const splitMessageId = (id: string) => {
   const i = id.indexOf("-");
   return [id.slice(0, i), id.slice(i + 1)] as const;
@@ -120,6 +171,8 @@ export async function publish(ticketId: string, checkout: string) {
   const parsed = resultSchema.safeParse(JSON.parse(raw ?? "null"));
   if (!parsed.success) return fail("the fix job didn't hand back a result");
   const result: Result = parsed.data;
+  if (result.agent_limit && t.auth === "subscription")
+    return planLimit(t, followup, result.agent_limit.resets);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
   if (!result.gate_ok) return fail(result.gate_reasons.join("; ") || "the gate failed");
 

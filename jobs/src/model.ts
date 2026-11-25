@@ -83,7 +83,11 @@ export function runClaude(
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code === 0) resolve(out);
-      else reject(new Error(`claude exited ${code}: ${err.slice(0, 300)}`));
+      // stdout rides along: Claude Code prints its JSON result (a usage limit, say) even when it fails.
+      else
+        reject(
+          Object.assign(new Error(`claude exited ${code}: ${err.slice(0, 300)}`), { stdout: out }),
+        );
     });
     child.stdin.end(input);
   });
