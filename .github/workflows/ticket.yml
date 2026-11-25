@@ -93,12 +93,12 @@ jobs:
             [[ "$id" =~ ^[a-z0-9]{6}$ ]] && gh workflow run ticket.yml --repo "$GITHUB_REPOSITORY" -f ticket_id="$id"
           done
 
-  # The agent's VM. After the agent starts, nothing here holds a Slack, GitHub or API secret:
-  # screenshots go through the Worker's one-ticket relay and the patch leaves as a job output.
-  fix:
+  # Its own VM, which never runs the agent or the target's code, so it may hold the Slack, Figma
+  # and API secrets. Checks the ticket, marks it running and leaves its inputs in the Worker.
+  prepare:
     if: github.event.action == 'fix' || github.event.action == 'followup' || inputs.ticket_id != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -107,7 +107,6 @@ jobs:
       repo_name: ${{ steps.prepare.outputs.repo_name }}
       ref: ${{ steps.prepare.outputs.ref }}
       base: ${{ steps.prepare.outputs.base }}
-      result: ${{ steps.send.outputs.result }}
     env:
       TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
       FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
@@ -123,51 +122,77 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Prepare (checks, images, frame)
+      - name: Prepare
         id: prepare
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
           FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
-        run: |
-          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
-          node jobs/src/fix.ts prepare "$TICKET_ID" "$REPORT" $FOLLOWUP_TS
+        run: node jobs/src/fix.ts prepare "$TICKET_ID" $FOLLOWUP_TS
+
+  # The agent's VM. It runs the agent and the target's build, and any step with sudo can read
+  # every secret the job references from the runner's memory, so this job references none.
+  # It trades its OIDC token for a one-ticket grant: inputs, files, Anthropic (through the
+  # Worker's metered proxy) and the screenshot upload all go through the Worker with it.
+  # jobs/test/workflows.test.ts fails CI if a secret ever shows up here.
+  fix:
+    needs: prepare
+    if: needs.prepare.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      result: ${{ steps.send.outputs.result }}
+    env:
+      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+      # First, before anything runs target code: this run's one grant goes to this ticket.
+      - name: Grant and inputs
+        run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT"
       # Public target repos need no token to read; private ones need actions-private (not built).
       - name: Check out the target
-        if: steps.prepare.outputs.go == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ steps.prepare.outputs.repo }}
-          ref: ${{ steps.prepare.outputs.ref }}
+          repository: ${{ needs.prepare.outputs.repo }}
+          ref: ${{ needs.prepare.outputs.ref }}
           path: target
           fetch-depth: 50
           persist-credentials: false
       - name: Fetch the base for the diff
-        if: steps.prepare.outputs.go == 'true'
         env:
-          BASE: ${{ steps.prepare.outputs.base }}
+          BASE: ${{ needs.prepare.outputs.base }}
         run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
       - name: Agent
-        if: steps.prepare.outputs.go == 'true'
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          FIREBASE_DEV_WEB_CONFIG: ${{ secrets.FIREBASE_DEV_WEB_CONFIG }}
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+          ANTHROPIC_BASE_URL: ${{ vars.WORKER_URL }}/anthropic
+          # Public web config (it ships in the staging site's JS), so a variable, not a secret.
+          FIREBASE_DEV_WEB_CONFIG: ${{ vars.FIREBASE_DEV_WEB_CONFIG }}
         run: |
           npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" > /dev/null
           node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
       - name: Gate
-        if: steps.prepare.outputs.go == 'true'
         run: node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
       - name: Screenshots to the ticket thread
         id: send
-        if: always() && steps.prepare.outputs.go == 'true'
+        if: always()
         run: node jobs/src/fix.ts send "$REPORT"
 
   # A fresh VM: applies the patch, gates it again and opens the draft PR. It never runs the patched code.
   publish:
-    needs: fix
-    if: always() && needs.fix.outputs.go == 'true'
+    needs: [prepare, fix]
+    if: always() && needs.prepare.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -192,19 +217,19 @@ jobs:
           client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
           private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ needs.fix.outputs.repo_name }}
+          repositories: ${{ needs.prepare.outputs.repo_name }}
           permission-contents: write
           permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ needs.fix.outputs.repo }}
-          ref: ${{ needs.fix.outputs.ref }}
+          repository: ${{ needs.prepare.outputs.repo }}
+          ref: ${{ needs.prepare.outputs.ref }}
           path: target
           fetch-depth: 50
           persist-credentials: false
       - name: Fetch the base for the gate
         env:
-          BASE: ${{ needs.fix.outputs.base }}
+          BASE: ${{ needs.prepare.outputs.base }}
         run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
       - name: Publish
         env:
