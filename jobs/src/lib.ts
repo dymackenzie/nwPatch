@@ -1,0 +1,154 @@
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+
+export function need(name: string) {
+  const v = process.env[name];
+  if (!v) throw new Error(`${name} is not set`);
+  return v;
+}
+
+export const readJson = <T>(path: string) => JSON.parse(readFileSync(path, "utf8")) as T;
+export const writeJson = (path: string, data: unknown) =>
+  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`);
+
+// Step outputs for the workflow; a no-op outside Actions.
+export function output(name: string, value: string) {
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${name}=${value}\n`);
+}
+
+export const slug = (s: string, max = 32) =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, max)
+    .replace(/-+$/, "") || "x";
+
+export type Ticket = {
+  id: string;
+  message_id: string;
+  target: string;
+  area: string | null;
+  kind: string;
+  state: string;
+  section: string | null;
+  device: string | null;
+  browser: string | null;
+  viewport: string | null;
+  summary: string;
+  item: string;
+  force: number;
+  needs_art: number;
+  channel: string | null;
+  thread_ts: string | null;
+  post_ts: string | null;
+  branch: string | null;
+  pr_number: number | null;
+  pr_url: string | null;
+  pr_opened_at: string | null;
+  preview_url: string | null;
+  preview_warned: number;
+  created_at: string;
+};
+
+export async function api<T = unknown>(
+  path: string,
+  init: { method?: string; body?: unknown } = {},
+) {
+  const res = await fetch(`${need("WORKER_URL")}/api${path}`, {
+    method: init.method ?? "GET",
+    headers: {
+      authorization: `Bearer ${need("HOTFIX_API_SECRET")}`,
+      "content-type": "application/json",
+    },
+    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+  });
+  if (res.status === 404) return null as T;
+  if (!res.ok) throw new Error(`api ${init.method ?? "GET"} ${path.split("?")[0]}: ${res.status}`);
+  return (res.status === 204 ? null : await res.json()) as T;
+}
+
+export async function slack<T = Record<string, unknown>>(
+  method: string,
+  args: Record<string, unknown>,
+) {
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(args)) {
+    if (v !== undefined) body.set(k, typeof v === "string" ? v : JSON.stringify(v));
+  }
+  const res = await fetch(`https://slack.com/api/${method}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` },
+    body,
+  });
+  const json = (await res.json()) as { ok: boolean; error?: string };
+  if (!json.ok) throw new Error(`slack ${method}: ${json.error}`);
+  return json as T;
+}
+
+export async function slackDownload(url: string) {
+  const res = await fetch(url, { headers: { authorization: `Bearer ${need("SLACK_BOT_TOKEN")}` } });
+  if (!res.ok) throw new Error(`slack file: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+export async function slackUpload(
+  channel: string,
+  thread: string,
+  files: { path: string; title: string }[],
+  comment?: string,
+) {
+  const ids: { id: string; title: string }[] = [];
+  for (const f of files) {
+    const data = readFileSync(f.path);
+    const { upload_url, file_id } = await slack<{ upload_url: string; file_id: string }>(
+      "files.getUploadURLExternal",
+      { filename: f.path.split("/").pop(), length: String(data.length) },
+    );
+    const res = await fetch(upload_url, { method: "POST", body: data });
+    if (!res.ok) throw new Error(`slack upload: ${res.status}`);
+    ids.push({ id: file_id, title: f.title });
+  }
+  if (!ids.length) return;
+  await slack("files.completeUploadExternal", {
+    files: ids,
+    channel_id: channel,
+    thread_ts: thread,
+    initial_comment: comment,
+  });
+}
+
+export async function github<T = unknown>(
+  path: string,
+  init: { method?: string; body?: unknown } = {},
+) {
+  const res = await fetch(`https://api.github.com${path}`, {
+    method: init.method ?? "GET",
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${need("GH_TOKEN")}`,
+      "user-agent": "nwplus-hotfix-bot",
+      "x-github-api-version": "2022-11-28",
+    },
+    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+  });
+  if (!res.ok)
+    throw new Error(`github ${init.method ?? "GET"} ${path.split("?")[0]}: ${res.status}`);
+  return (res.status === 204 ? null : await res.json()) as T;
+}
+
+export const post = (channel: string, thread: string | null, text: string, blocks?: unknown[]) =>
+  slack<{ ts: string }>("chat.postMessage", {
+    channel,
+    thread_ts: thread ?? undefined,
+    text,
+    blocks,
+  });
+
+export async function react(channel: string, ts: string, name: string, on = true) {
+  try {
+    await slack(on ? "reactions.add" : "reactions.remove", { channel, timestamp: ts, name });
+  } catch (e) {
+    // Already there (or already gone) is fine.
+    if (!/already_reacted|no_reaction/.test(String(e))) throw e;
+  }
+}
