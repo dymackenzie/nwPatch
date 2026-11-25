@@ -181,6 +181,25 @@ describe("report", () => {
     expect(sent("POST", /reactions\.add/).map(slackArgs)[0]?.name).toBe("robot_face");
   });
 
+  it("shows a reporter's Q&A as Q&A, escaped once", async () => {
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+    on(
+      "POST",
+      /\/api\/tickets$/,
+      (c) => ({
+        ...ticket({ summary: (c.body as { summary: string }).summary, post_ts: null }),
+        created: true,
+      }),
+      201,
+    );
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+    await report(dir([item({ summary: "Q&A link on Home -> FAQ is dead" })]));
+    const blocks = String(sent("POST", /chat\.postMessage/).map(slackArgs)[0]?.blocks);
+    expect(blocks).toContain("Q&amp;A link on Home -&gt; FAQ is dead");
+    expect(blocks).not.toContain("&amp;amp;");
+  });
+
   it("posts nothing again when a re-run finds the tickets it already made", async () => {
     on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
     on("POST", /\/api\/tickets$/, () => ({ ...ticket(), created: false }));
