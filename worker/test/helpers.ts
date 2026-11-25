@@ -44,7 +44,14 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
       dispatched.push({ type, payload });
     },
     targets: [target],
-    secrets: { slackSigning: "test-signing", api: "test-api", githubWebhook: "test-gh" },
+    secrets: {
+      slackSigning: "test-signing",
+      api: "test-api",
+      githubWebhook: "test-gh",
+      slackToken: "xoxb-test",
+      anthropic: "sk-ant-real",
+    },
+    oidc: OIDC,
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };
@@ -94,6 +101,63 @@ export const api = (path: string, init: RequestInit = {}, token = "test-api") =>
     ...init,
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
   });
+
+export const OIDC = {
+  audience: "hotfix-bot",
+  repo: "nwplus/hotfix-bot",
+  ref: "refs/heads/main",
+  workflow: "ticket.yml",
+  jwksUrl: "https://jwks.test/keys",
+};
+
+const b64url = (b: Uint8Array | string) =>
+  btoa(typeof b === "string" ? b : String.fromCharCode(...b))
+    .replace(/=+$/, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+// A stand-in for GitHub's OIDC issuer: its own RSA key, its JWKS, and tokens signed with it.
+export async function oidcKit() {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const jwk = {
+    ...((await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey),
+    kid: "k1",
+  };
+  const sign = async (over: Record<string, unknown> = {}, kid = "k1") => {
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: "https://token.actions.githubusercontent.com",
+      aud: "hotfix-bot",
+      exp: now + 300,
+      nbf: now - 5,
+      repository: "nwplus/hotfix-bot",
+      ref: "refs/heads/main",
+      workflow_ref: "nwplus/hotfix-bot/.github/workflows/ticket.yml@refs/heads/main",
+      job_workflow_ref: "nwplus/hotfix-bot/.github/workflows/ticket.yml@refs/heads/main",
+      event_name: "workflow_dispatch",
+      run_id: "1001",
+      runner_environment: "github-hosted",
+      ...over,
+    };
+    const head = `${b64url(JSON.stringify({ alg: "RS256", kid }))}.${b64url(JSON.stringify(claims))}`;
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      new TextEncoder().encode(head),
+    );
+    return `${head}.${b64url(new Uint8Array(sig))}`;
+  };
+  return { jwks: { keys: [jwk] }, sign };
+}
 
 export const event = (e: Record<string, unknown>) =>
   JSON.stringify({ type: "event_callback", team_id: "T0NWPLUS", event: e });

@@ -14,6 +14,7 @@ import {
   LEAD,
   MEMBER,
   makeDeps,
+  oidcKit,
   QA,
   slackRequest,
 } from "./helpers.ts";
@@ -22,7 +23,7 @@ const store = () => new D1Store(env.DB);
 
 beforeEach(async () => {
   await env.DB.batch(
-    ["messages", "qa_threads", "tickets", "settings", "spend"].map((t) =>
+    ["messages", "qa_threads", "tickets", "settings", "spend", "grants", "runs"].map((t) =>
       env.DB.prepare(`delete from ${t}`),
     ),
   );
@@ -457,14 +458,14 @@ describe("github webhooks", () => {
   });
 });
 
-describe("screenshot relay", () => {
-  it("uploads to one ticket's thread with a scoped token, and nothing else", async () => {
+describe("OIDC grants", () => {
+  async function setup(state = "running") {
     const s = store();
     const t = await s.createTicket({
       message_id: "m",
       target: "nwhacks-2027",
       kind: "site-bug",
-      state: "running",
+      state: state as "running",
       summary: "x",
       channel: HOTFIX,
       thread_ts: "600.000",
@@ -478,10 +479,37 @@ describe("screenshot relay", () => {
       channel: HOTFIX,
       thread_ts: "601.000",
     });
-    const { deps, calls } = makeDeps(s);
-    const uploads: string[] = [];
-    deps.fetcher = async (url) => {
-      uploads.push(String(url));
+    const inputs = {
+      mode: "fix",
+      files: [
+        {
+          name: "shot.png",
+          source: "slack",
+          url: "https://files.slack.com/files-pri/T1-F1/shot.png",
+        },
+        { name: "evil", source: "slack", url: "https://evil.test/x" },
+      ],
+    };
+    await s.setInputs(t.id, JSON.stringify(inputs));
+    await s.setInputs(other.id, JSON.stringify(inputs));
+    const kit = await oidcKit();
+    const { deps, calls, settle } = makeDeps(s);
+    const seen: { url: string; headers: Record<string, string> }[] = [];
+    deps.fetcher = async (input, init) => {
+      const url = String(input);
+      seen.push({ url, headers: Object.fromEntries(new Headers(init?.headers).entries()) });
+      if (url === "https://jwks.test/keys") return Response.json(kit.jwks);
+      if (url.startsWith("https://files.slack.com/"))
+        return new Response(new Uint8Array([137, 80, 78, 71]), {
+          headers: { "content-type": "image/png" },
+        });
+      if (url.startsWith("https://api.anthropic.com/v1/messages")) {
+        const sse =
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}\n\nevent: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50000}}\n\n';
+        return new Response(sse, {
+          headers: { "content-type": "text/event-stream", "request-id": "req_1" },
+        });
+      }
       return new Response("ok");
     };
     deps.slack = {
@@ -495,33 +523,98 @@ describe("screenshot relay", () => {
       },
     };
     const app = createApp(deps);
-    const { token } = (await (
-      await app.fetch(api(`/tickets/${t.id}/upload-token`, { method: "POST" }))
-    ).json()) as { token: string };
-    const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
-    const file = (id: string, auth: string) =>
+    const exchange = async (jwt: string, ticket_id = t.id) =>
       app.fetch(
-        new Request(`https://bot.test/upload/${id}/file?name=after-393x852.png`, {
+        new Request("https://bot.test/oidc/exchange", {
           method: "POST",
-          headers: {
-            authorization: auth,
-            "content-type": "image/png",
-            "content-length": String(png.length),
-          },
-          body: png,
+          headers: { authorization: `Bearer ${jwt}` },
+          body: JSON.stringify({ ticket_id }),
         }),
       );
+    return { s, t, other, kit, app, exchange, seen, calls, settle };
+  }
 
-    expect((await file(t.id, "Upload nope")).status).toBe(401);
-    expect((await file(other.id, `Upload ${token}`)).status).toBe(401);
-    const ok = await file(t.id, `Upload ${token}`);
-    expect(await ok.json()).toEqual({ file_id: "F0ABCDEF1" });
-    expect(uploads).toEqual(["https://files.slack.test/u"]);
+  it("refuses tokens that aren't from ticket.yml on main in this repo", async () => {
+    const { kit, exchange } = await setup();
+    for (const over of [
+      { repository: "someone/fork" },
+      { ref: "refs/heads/feature" },
+      { workflow_ref: "nwplus/hotfix-bot/.github/workflows/ci.yml@refs/heads/main" },
+      { aud: "something-else" },
+      { exp: Math.floor(Date.now() / 1000) - 10 },
+      { event_name: "pull_request" },
+      { runner_environment: "self-hosted" },
+    ]) {
+      expect((await exchange(await kit.sign(over))).status, JSON.stringify(over)).toBe(401);
+    }
+    expect((await exchange(await kit.sign({}, "unknown-kid"))).status).toBe(401);
+    const forged = `${(await kit.sign()).split(".").slice(0, 2).join(".")}.${btoa("nope")}`;
+    expect((await exchange(forged)).status).toBe(401);
+  });
 
-    const done = await app.fetch(
-      new Request(`https://bot.test/upload/${t.id}/complete`, {
+  it("gives a run one ticket, and a ticket one run", async () => {
+    const { t, other, kit, exchange } = await setup();
+    expect((await exchange(await kit.sign({ run_id: "1001" }))).status).toBe(200);
+    // The agent mints its own OIDC token in the same run and asks for another ticket.
+    expect((await exchange(await kit.sign({ run_id: "1001" }), other.id)).status).toBe(409);
+    // Another run can't take a ticket that's already claimed.
+    expect((await exchange(await kit.sign({ run_id: "2002" }), t.id)).status).toBe(409);
+    // A re-run attempt of the same run can.
+    expect((await exchange(await kit.sign({ run_id: "1001" }), t.id)).status).toBe(200);
+  });
+
+  it("only grants prepared, running tickets", async () => {
+    const { kit, exchange } = await setup("queued");
+    expect((await exchange(await kit.sign())).status).toBe(409);
+  });
+
+  it("serves inputs and only the listed Slack files, with the bot token added", async () => {
+    const { app, kit, exchange, seen } = await setup();
+    const { token } = (await (await exchange(await kit.sign())).json()) as { token: string };
+    const auth = { authorization: `Bearer ${token}` };
+    const inputs = (await (
+      await app.fetch(new Request("https://bot.test/grant/inputs", { headers: auth }))
+    ).json()) as { inputs: { mode: string } };
+    expect(inputs.inputs.mode).toBe("fix");
+    const file = await app.fetch(new Request("https://bot.test/grant/files/0", { headers: auth }));
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([137, 80, 78, 71]));
+    expect(
+      seen.find((x) => x.url.startsWith("https://files.slack.com/"))?.headers.authorization,
+    ).toBe("Bearer xoxb-test");
+    expect(
+      (await app.fetch(new Request("https://bot.test/grant/files/1", { headers: auth }))).status,
+    ).toBe(404);
+    expect(
+      (
+        await app.fetch(
+          new Request("https://bot.test/grant/files/0", {
+            headers: { authorization: "Bearer nope" },
+          }),
+        )
+      ).status,
+    ).toBe(401);
+  });
+
+  it("posts screenshots to the ticket's thread only", async () => {
+    const { app, kit, exchange, calls } = await setup();
+    const { token } = (await (await exchange(await kit.sign())).json()) as { token: string };
+    const png = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+    const up = await app.fetch(
+      new Request("https://bot.test/grant/upload/file?name=after.png", {
         method: "POST",
-        headers: { authorization: `Upload ${token}` },
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "image/png",
+          "content-length": String(png.length),
+        },
+        body: png,
+      }),
+    );
+    expect(await up.json()).toEqual({ file_id: "F0ABCDEF1" });
+    const done = await app.fetch(
+      new Request("https://bot.test/grant/upload/complete", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
         body: JSON.stringify({
           files: [{ id: "F0ABCDEF1", title: "After" }],
           comment: "<!channel> Before / After",
@@ -529,11 +622,62 @@ describe("screenshot relay", () => {
       }),
     );
     expect(done.status).toBe(204);
-    const complete = calls.find((c) => c.method === "files.completeUploadExternal");
-    expect(complete?.args).toMatchObject({
+    expect(calls.find((c) => c.method === "files.completeUploadExternal")?.args).toMatchObject({
       channel_id: HOTFIX,
       thread_ts: "600.000",
       initial_comment: " Before / After",
     });
+  });
+
+  it("proxies Anthropic with the real key, meters the cost and stops at the cap", async () => {
+    const { s, t, app, kit, exchange, seen, settle } = await setup();
+    const { token } = (await (await exchange(await kit.sign())).json()) as { token: string };
+    const call = () =>
+      app.fetch(
+        new Request("https://bot.test/anthropic/v1/messages?beta=true", {
+          method: "POST",
+          headers: {
+            "x-api-key": token,
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({ model: "claude-opus-5-5", stream: true }),
+        }),
+      );
+    const first = await call();
+    expect(first.status).toBe(200);
+    expect(await first.text()).toContain("message_delta");
+    await settle();
+    const up = seen.find((x) => x.url.startsWith("https://api.anthropic.com"));
+    expect(up?.url).toBe("https://api.anthropic.com/v1/messages?beta=true");
+    expect(up?.headers["x-api-key"]).toBe("sk-ant-real");
+    // 100k in at $4/M plus 50k out at $20/M is $1.40.
+    expect((await s.getTicket(t.id))?.cost_usd).toBeCloseTo(1.4);
+    await (await call()).text();
+    await settle();
+    await (await call()).text(); // $4.20 spent, past the $3 cap after this one
+    await settle();
+    const stopped = await call();
+    expect(stopped.status).toBe(403);
+    expect(
+      (
+        await app.fetch(
+          new Request("https://bot.test/anthropic/v1/complete", {
+            method: "POST",
+            headers: { "x-api-key": token },
+          }),
+        )
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await app.fetch(
+          new Request("https://bot.test/anthropic/v1/messages", {
+            method: "POST",
+            headers: { "x-api-key": "f".repeat(48) },
+          }),
+        )
+      ).status,
+    ).toBe(401);
   });
 });

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
@@ -12,6 +12,7 @@ import {
   LEAD,
   MEMBER,
   makeDeps,
+  oidcKit,
   QA,
   slackRequest,
 } from "./helpers.ts";
@@ -20,7 +21,8 @@ import {
 // overcounts the CPU the real Worker spends (D1 runs elsewhere).
 function d1(): D1Database {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(join(import.meta.dirname, "../migrations/0001_init.sql"), "utf8"));
+  const dir = join(import.meta.dirname, "../migrations");
+  for (const f of readdirSync(dir).sort()) db.exec(readFileSync(join(dir, f), "utf8"));
   const statement = (sql: string, args: unknown[] = []) => ({
     bind: (...a: unknown[]) => statement(sql, a),
     first: async () => (db.prepare(sql).get(...(args as never[])) as unknown) ?? null,
@@ -64,7 +66,33 @@ describe("CPU per request", () => {
       });
     }
     const { deps, settle } = makeDeps(store);
+    const kit = await oidcKit();
+    const job = await store.createTicket({
+      message_id: "mj",
+      target: "nwhacks-2027",
+      kind: "site-bug",
+      state: "running",
+      summary: "job",
+    });
+    await store.setInputs(job.id, JSON.stringify({ mode: "fix", files: [] }));
+    // A long agent turn: about 120 KB of streamed events, usage at both ends.
+    const sse = `data: {"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":1}}}\n\n${'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"some code and words"}}\n\n'.repeat(1400)}data: {"type":"message_delta","usage":{"output_tokens":2000}}\n\n`;
+    deps.fetcher = async (input) => {
+      const url = String(input);
+      if (url === "https://jwks.test/keys") return Response.json(kit.jwks);
+      return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+    };
     const app = createApp(deps);
+    const jwt = await kit.sign({ run_id: "42" });
+    const grant = (await (
+      await app.fetch(
+        new Request("https://bot.test/oidc/exchange", {
+          method: "POST",
+          headers: { authorization: `Bearer ${jwt}` },
+          body: JSON.stringify({ ticket_id: job.id }),
+        }),
+      )
+    ).json()) as { token: string };
     let n = 0;
 
     const handlers: Record<string, () => Promise<unknown>> = {
@@ -122,6 +150,25 @@ describe("CPU per request", () => {
           ),
         ),
       api: async () => app.fetch(api("/tickets?target=nwhacks-2027&open=1")),
+      "oidc exchange": async () =>
+        app.fetch(
+          new Request("https://bot.test/oidc/exchange", {
+            method: "POST",
+            headers: { authorization: `Bearer ${jwt}` },
+            body: JSON.stringify({ ticket_id: job.id }),
+          }),
+        ),
+      "anthropic proxy": async () => {
+        const res = await app.fetch(
+          new Request("https://bot.test/anthropic/v1/messages", {
+            method: "POST",
+            headers: { "x-api-key": grant.token },
+            body: "{}",
+          }),
+        );
+        await res.text();
+        await settle();
+      },
     };
 
     for (const [name, fn] of Object.entries(handlers)) {
