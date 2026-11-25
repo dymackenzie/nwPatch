@@ -19,6 +19,7 @@ import {
   makeDeps,
   newTicket,
   OUTSIDE,
+  OWNER,
   oidcKit,
   QA,
   slackRequest,
@@ -31,9 +32,17 @@ const base = { target: T, kind: "site-bug", summary: "x" } as const;
 
 beforeEach(async () => {
   await env.DB.batch(
-    ["messages", "qa_threads", "tickets", "settings", "spend", "grants", "runs", "results"].map(
-      (t) => env.DB.prepare(`delete from ${t}`),
-    ),
+    [
+      "messages",
+      "qa_threads",
+      "tickets",
+      "settings",
+      "spend",
+      "grants",
+      "runs",
+      "results",
+      "presses",
+    ].map((t) => env.DB.prepare(`delete from ${t}`)),
   );
 });
 
@@ -1232,5 +1241,173 @@ describe("github dispatch", () => {
       event_type: "fix",
       client_payload: { ticket_id: "abc123" },
     });
+  });
+});
+
+describe("fixes on the owner's Claude plan", () => {
+  const press = (user: string, action_id: string, value: string) =>
+    interaction({
+      type: "block_actions",
+      user: { id: user },
+      channel: { id: HOTFIX },
+      message: { ts: "1" },
+      response_url: "https://hooks.slack.test/r",
+      actions: [{ action_id, value }],
+    });
+
+  async function setup(state = "routed", auth: "api" | "subscription" = "api") {
+    const s = store();
+    await message(s, `${QA}-50.000`, MEMBER);
+    let t = await newTicket(s, {
+      ...base,
+      message_id: `${QA}-50.000`,
+      state: "queued",
+      channel: HOTFIX,
+      thread_ts: "700.000",
+    });
+    if (state !== "queued")
+      t = (await s.updateTicket(t.id, { state: state as "routed" })) as Ticket;
+    if (auth === "subscription") await s.setAuth(t.id, "subscription");
+    const made = makeDeps(s);
+    made.deps.owner = OWNER;
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const click = async (user: string, action: string, value = t.id) => {
+      await app.fetch(await slackRequest("/slack/interactions", press(user, action, value)));
+      await made.settle();
+    };
+    const noPlanRuns = () => made.dispatched.every((x) => x.payload.auth === undefined);
+    return { s, t, app, click, replies, noPlanRuns, ...made };
+  }
+
+  it("only lets the owner press it, and records the press", async () => {
+    const { s, t, click, replies, dispatched } = await setup();
+    await click(LEAD, "fix_subscription");
+    expect(replies).toEqual(["Only name-U0OWNER001 can start this."]);
+    expect(dispatched).toEqual([]);
+    await click(OWNER, "fix_subscription");
+    expect(dispatched).toEqual([
+      { type: "fix", payload: { ticket_id: t.id, target: T, auth: "subscription" } },
+    ]);
+    expect((await s.getTicket(t.id))?.auth).toBe("subscription");
+    expect(
+      await env.DB.prepare("select count(*) as n from presses where user = ?")
+        .bind(OWNER)
+        .first("n"),
+    ).toBe(1);
+  });
+
+  it("is off with no owner set", async () => {
+    const { deps, click, replies, dispatched } = await setup();
+    deps.owner = null;
+    await click(OWNER, "fix_subscription");
+    expect(replies[0]).toContain("turned off");
+    expect(dispatched).toEqual([]);
+  });
+
+  it("never starts from the queue, resume, Retry, the cron, triage or a follow-up reply", async () => {
+    const { s, t, deps, app, click, noPlanRuns, dispatched, settle } = await setup(
+      "queued",
+      "subscription",
+    );
+    await drainQueue(deps, target);
+    await tick(deps);
+    expect(dispatched).toEqual([]);
+    await s.updateTicket(t.id, { state: "triaged" });
+    await app.fetch(
+      await slackRequest(
+        "/slack/commands",
+        new URLSearchParams({ text: "resume", user_id: LEAD, channel_id: HOTFIX }).toString(),
+      ),
+    );
+    await settle();
+    expect(dispatched).toEqual([]);
+    // A lead's Retry runs it on the API, never the plan.
+    await s.updateTicket(t.id, { state: "queued" });
+    await s.updateTicket(t.id, { state: "failed", error: "x" });
+    await click(LEAD, "retry");
+    expect(dispatched.map((x) => x.type)).toEqual(["fix"]);
+    expect((await s.getTicket(t.id))?.auth).toBe("api");
+    await app.fetch(
+      await slackRequest(
+        "/slack/events",
+        event({
+          type: "message",
+          channel: HOTFIX,
+          ts: "800.000",
+          user: MEMBER,
+          text: "new report",
+        }),
+      ),
+    );
+    await settle();
+    expect(noPlanRuns()).toBe(true);
+  });
+
+  it("asks the owner before a follow-up on a plan-made fix, and starts it on their press", async () => {
+    const { s, t, app, click, calls, dispatched, settle, noPlanRuns } = await setup(
+      "queued",
+      "subscription",
+    );
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await app.fetch(
+      await slackRequest(
+        "/slack/events",
+        event({
+          type: "message",
+          channel: HOTFIX,
+          ts: "701.000",
+          thread_ts: "700.000",
+          user: MEMBER,
+          text: "still off",
+        }),
+      ),
+    );
+    await settle();
+    expect(dispatched).toEqual([]);
+    expect(
+      calls.some((c) => JSON.stringify(c.args.blocks ?? "").includes("followup_subscription")),
+    ).toBe(true);
+    await click(LEAD, "followup_subscription", `${t.id}|701.000`);
+    expect(dispatched).toEqual([]);
+    expect(noPlanRuns()).toBe(true);
+    await click(OWNER, "followup_subscription", `${t.id}|701.000`);
+    expect(dispatched).toEqual([
+      {
+        type: "followup",
+        payload: { ticket_id: t.id, ts: "701.000", target: T, auth: "subscription" },
+      },
+    ]);
+  });
+
+  it("lets each press start exactly one run, and only for a plan ticket", async () => {
+    const { t, app, click } = await setup();
+    const claim = (run: string, id = t.id) =>
+      app.fetch(
+        api(`/tickets/${id}/claim-press`, {
+          method: "POST",
+          body: JSON.stringify({ run_id: run, kind: "fix" }),
+        }),
+      );
+    expect((await claim("r1")).status).toBe(409);
+    await click(OWNER, "fix_subscription");
+    expect((await claim("r1")).status).toBe(204);
+    expect((await claim("r2")).status).toBe(409);
+  });
+
+  it("waits with the plan button when the API path can't run", async () => {
+    const { s, t, deps, calls, dispatched } = await setup("queued");
+    deps.secrets.anthropic = "";
+    await drainQueue(deps, target);
+    expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    expect(
+      calls.some((c) => JSON.stringify(c.args.blocks ?? "").includes("fix_subscription")),
+    ).toBe(true);
   });
 });

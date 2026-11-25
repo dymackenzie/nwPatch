@@ -11,6 +11,7 @@ export const HOTFIX = "C0HOTFIX01";
 export const QA = "C0GENERAL1";
 export const OUTSIDE = "C0NOTIN001";
 export const DESIGNER = "U0DESIGN01";
+export const OWNER = "U0OWNER001";
 
 export const target: Target = {
   ...(shipped[0] as Target),
@@ -37,7 +38,9 @@ export function fakeSlack(opts: { slowMs?: number } = {}) {
       if (opts.slowMs) await new Promise((r) => setTimeout(r, opts.slowMs));
       if (method === "users.info") {
         const id = args.user as string;
-        return { user: { id, is_restricted: id === GUEST } } as never;
+        return {
+          user: { id, is_restricted: id === GUEST, profile: { display_name: `name-${id}` } },
+        } as never;
       }
       if (method === "conversations.replies" && args.channel === OUTSIDE)
         throw new Error("slack conversations.replies: not_in_channel");
@@ -67,6 +70,7 @@ export function makeDeps(store: Store, opts: { slowMs?: number } = {}) {
     },
     oidc: OIDC,
     proxy: { models: ["claude-opus-5-5", "claude-haiku-5-5"], maxTokens: 32000 },
+    owner: null,
     defer: (p) => pending.push(p),
     fetcher: async () => new Response("ok"),
   };
