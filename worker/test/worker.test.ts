@@ -1328,6 +1328,27 @@ describe("fixes on a lead's own Claude plan", () => {
     expect((await claim("r2")).status).toBe(409);
   });
 
+  it("holds plan presses to the target's limit of 3 fix jobs at once, with API runs", async () => {
+    const { s, click, replies, dispatched } = await setup();
+    for (let i = 0; i < 3; i++) {
+      const x = await newTicket(s, { ...base, message_id: `busy${i}`, state: "queued" });
+      await s.updateTicket(x.id, { state: "running" });
+    }
+    await click(OWNER, "fix_subscription");
+    expect(replies).toEqual([
+      "3 fixes are already running for this site. Press again when one finishes.",
+    ]);
+    expect(dispatched).toEqual([]);
+  });
+
+  it("lets two presses use the same person's plan at once", async () => {
+    const { s, click, dispatched } = await setup();
+    const other = await newTicket(s, { ...base, message_id: "m2", state: "routed" });
+    await click(OWNER, "fix_subscription");
+    await click(OWNER, "fix_subscription", other.id);
+    expect(dispatched.filter((x) => x.payload.auth === "subscription")).toHaveLength(2);
+  });
+
   it("is off with an empty list", async () => {
     const { deps, click, replies, dispatched } = await setup();
     deps.planOwners = [];
