@@ -1,10 +1,12 @@
+import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Hono } from "hono";
 import type { Deps } from "./app.ts";
 import type { Grant, Ticket } from "./store.ts";
 
 // The fix job's VM runs the agent and the target's code, so it holds no secrets at all. It trades
-// its GitHub OIDC token for a grant that works for one ticket, for two hours, up to the job's
-// budget: read that ticket's inputs, stream its Slack files, call Anthropic, post screenshots.
+// its GitHub OIDC token for a grant that works for one ticket, while it's running, until the job's
+// time limit, up to the job's budget: read its inputs, stream its Slack files, call Anthropic,
+// post screenshots, hand back its result.
 
 export type OidcConfig = {
   audience: string;
@@ -13,6 +15,8 @@ export type OidcConfig = {
   workflow: string;
   jwksUrl?: string;
 };
+
+export type ProxyConfig = { models: string[]; maxTokens: number };
 
 export type Claims = {
   iss: string;
@@ -25,9 +29,12 @@ export type Claims = {
   job_workflow_ref?: string;
   event_name: string;
   run_id: string;
+  run_attempt?: string;
   runner_environment?: string;
 };
 
+// ticket.yml's fix job timeout, plus 5 minutes.
+export const GRANT_MS = (60 + 5) * 60_000;
 const ISSUER = "https://token.actions.githubusercontent.com";
 const enc = new TextEncoder();
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -46,18 +53,20 @@ const b64urlBytes = (s: string) =>
 const b64urlJson = <T>(s: string) => JSON.parse(new TextDecoder().decode(b64urlBytes(s))) as T;
 
 type Jwk = JsonWebKey & { kid: string };
+type JwksCache = { at: number; keys: Jwk[] };
 
-async function jwks(d: Deps, url: string, fresh: boolean): Promise<Jwk[]> {
-  const cached = JSON.parse((await d.store.getSetting("oidc_jwks")) ?? "null") as {
-    at: number;
-    keys: Jwk[];
-  } | null;
-  if (cached && !fresh && Date.now() - cached.at < 3_600_000) return cached.keys;
+// Cached for an hour. An unknown kid refetches, but at most once every 5 minutes.
+async function findKey(d: Deps, url: string, kid: string) {
+  const cached = JSON.parse((await d.store.getSetting("oidc_jwks")) ?? "null") as JwksCache | null;
+  const hit = cached?.keys.find((k) => k.kid === kid);
+  const age = cached ? Date.now() - cached.at : Number.POSITIVE_INFINITY;
+  if (hit && age < 3_600_000) return hit;
+  if (cached && !hit && age < 300_000) return undefined;
   const res = await (d.fetcher ?? fetch)(url);
-  if (!res.ok) throw new Error(`jwks ${res.status}`);
+  if (!res.ok) return hit;
   const keys = ((await res.json()) as { keys: Jwk[] }).keys;
   await d.store.setSetting("oidc_jwks", JSON.stringify({ at: Date.now(), keys }));
-  return keys;
+  return keys.find((k) => k.kid === kid);
 }
 
 // RS256 against GitHub's published keys, then the claims that pin it to this repo's ticket workflow on main.
@@ -74,9 +83,7 @@ export async function verifyOidc(d: Deps, jwt: string, cfg: OidcConfig, now = Da
     return null;
   }
   if (header.alg !== "RS256") return null;
-  const url = cfg.jwksUrl ?? `${ISSUER}/.well-known/jwks`;
-  let jwk = (await jwks(d, url, false)).find((k) => k.kid === header.kid);
-  if (!jwk) jwk = (await jwks(d, url, true)).find((k) => k.kid === header.kid);
+  const jwk = await findKey(d, cfg.jwksUrl ?? `${ISSUER}/.well-known/jwks`, header.kid);
   if (!jwk) return null;
   const key = await crypto.subtle.importKey(
     "jwk",
@@ -111,8 +118,15 @@ export async function verifyOidc(d: Deps, jwt: string, cfg: OidcConfig, now = Da
   return checks.every(Boolean) ? claims : null;
 }
 
-// $ per million tokens, priced as the agent's model (Opus 5.5) so the cap errs on the safe side.
-const PRICE = { input: 4, output: 20, cacheWrite: 8, cacheRead: 0.2 };
+// $ per million tokens. Unknown models get the most expensive rate. Cache writes are the 1 hour kind.
+const PRICES: Record<string, [input: number, output: number]> = {
+  "claude-haiku-5-5": [0.1, 0.5],
+  "claude-sonnet-5-5": [2, 10],
+  "claude-opus-5-5": [4, 20],
+};
+const TOP: [number, number] = [8, 40];
+export const priceOf = (model: string | undefined) => (model && PRICES[model]) || TOP;
+
 type Usage = { input: number; output: number; cacheWrite: number; cacheRead: number };
 const FIELDS: [keyof Usage, RegExp][] = [
   ["input", /"input_tokens":\s*(\d+)/g],
@@ -120,49 +134,94 @@ const FIELDS: [keyof Usage, RegExp][] = [
   ["cacheWrite", /"cache_creation_input_tokens":\s*(\d+)/g],
   ["cacheRead", /"cache_read_input_tokens":\s*(\d+)/g],
 ];
-export const usageCost = (u: Usage) =>
-  (u.input * PRICE.input +
-    u.output * PRICE.output +
-    u.cacheWrite * PRICE.cacheWrite +
-    u.cacheRead * PRICE.cacheRead) /
-  1e6;
+export const usageCost = (u: Usage, model?: string) => {
+  const [inp, out] = priceOf(model);
+  return (u.input * inp + u.output * out + u.cacheWrite * inp * 2 + u.cacheRead * inp * 0.05) / 1e6;
+};
 
-// Passes the bytes through untouched and reads the usage numbers on the way (streamed or not).
-// Within one response the counts only grow, so the largest seen is the total.
-export function meter(done: (u: Usage) => void) {
+function readUsage(text: string, u: Usage) {
+  for (const [k, re] of FIELDS)
+    for (const m of text.matchAll(re)) u[k] = Math.max(u[k], Number(m[1]));
+}
+
+// Passes the bytes through untouched. Reads the opening chunks until message_start (model and input
+// usage), keeps only the last ~2 KB after that, and parses the final usage once at the end. Whatever
+// way the stream ends (done, cancelled, errored) it settles exactly once.
+export function metered(body: ReadableStream<Uint8Array>, done: (cost: number | null) => void) {
+  const reader = body.getReader();
   const dec = new TextDecoder();
-  const u: Usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
-  let tail = "";
-  return new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, ctl) {
-      ctl.enqueue(chunk);
-      const text = tail + dec.decode(chunk, { stream: true });
-      for (const [k, re] of FIELDS) {
-        for (const m of text.matchAll(re)) u[k] = Math.max(u[k], Number(m[1]));
+  let head = "";
+  let headDone = false;
+  const tail: Uint8Array[] = [];
+  let tailBytes = 0;
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    const end = new Uint8Array(tailBytes);
+    let at = 0;
+    for (const c of tail) {
+      end.set(c, at);
+      at += c.length;
+    }
+    const tailText = new TextDecoder().decode(end);
+    const u: Usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+    readUsage(head, u);
+    readUsage(tailText, u);
+    const model = head.match(/"model":\s*"([^"]+)"/)?.[1];
+    // No final usage block (a dropped stream): the caller keeps the whole reservation.
+    const final = /"stop_reason"/.test(tailText) && /"output_tokens"/.test(tailText);
+    done(final ? usageCost(u, model) : null);
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(ctl) {
+      try {
+        const { done: end, value } = await reader.read();
+        if (end) {
+          finish();
+          ctl.close();
+          return;
+        }
+        ctl.enqueue(value);
+        if (!headDone) {
+          head += dec.decode(value, { stream: true });
+          headDone = head.includes("message_start")
+            ? /"input_tokens"/.test(head)
+            : head.length > 8192;
+        }
+        tail.push(value);
+        tailBytes += value.length;
+        while (tail.length > 1 && tailBytes - (tail[0]?.length ?? 0) >= 2048)
+          tailBytes -= tail.shift()?.length ?? 0;
+      } catch (e) {
+        finish();
+        ctl.error(e);
       }
-      tail = text.slice(-200);
     },
-    flush() {
-      done(u);
-    },
-    // A dropped stream still counts what came through.
-    cancel() {
-      done(u);
+    async cancel(reason) {
+      finish();
+      await reader.cancel(reason);
     },
   });
 }
 
-const ANTHROPIC_PATHS = new Set(["/v1/messages", "/v1/messages/count_tokens"]);
-const FORWARD = ["content-type", "anthropic-version", "anthropic-beta", "accept"];
+const PNG_MAGIC = [137, 80, 78, 71, 13, 10, 26, 10];
+const SLACK_FILE_HOSTS =
+  /^https:\/\/(files\.slack\.com|[a-z0-9-]+\.slack-edge\.com|slack-files\.com)\//;
+type Body = {
+  model?: unknown;
+  max_tokens?: unknown;
+  tools?: { type?: unknown }[];
+  mcp_servers?: unknown;
+};
 
 export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
   const lookup = async (token: string | undefined): Promise<{ g: Grant; t: Ticket } | null> => {
     if (!token || !/^[0-9a-f]{48}$/.test(token)) return null;
     const g = await d.store.getGrant(await sha256(token));
-    if (!g || g.expires < Date.now()) return null;
+    if (!g || g.revoked || g.expires < Date.now()) return null;
     const t = await d.store.getTicket(g.ticket);
-    // A grant dies with its run's claim on the ticket (a Retry re-prepares and re-binds).
-    return t && t.run_id === g.run_id ? { g, t } : null;
+    return t?.state === "running" && t.run_id === g.run_id ? { g, t } : null;
   };
   const bearer = (h: string | undefined) => h?.match(/^Bearer (\S+)$/)?.[1];
 
@@ -173,6 +232,9 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     const { ticket_id } = await c.req.json<{ ticket_id?: string }>();
     const t = ticket_id ? await d.store.getTicket(ticket_id) : null;
     if (t?.state !== "running" || !t.inputs) return c.text("ticket isn't prepared", 409);
+    // A re-run attempt only gets in once the last attempt's grant is revoked or expired.
+    if (await d.store.liveGrants(t.id, Date.now()))
+      return c.text("this ticket already has a grant", 409);
     if (!(await d.store.bindRun(String(claims.run_id), t.id)))
       return c.text("this run or ticket is taken", 409);
     const target = d.targets.find((x) => x.id === t.target);
@@ -181,12 +243,16 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       hash: await sha256(token),
       ticket: t.id,
       run_id: String(claims.run_id),
-      expires: Date.now() + 2 * 3_600_000,
+      run_attempt: String(claims.run_attempt ?? "1"),
+      expires: Date.now() + GRANT_MS,
       cap: target?.budgets.per_job_usd ?? 3,
       spent: 0,
       uploads_left: 12,
+      revoked: 0,
+      inflight: 0,
     };
-    await d.store.createGrant(grant);
+    if (!(await d.store.createGrant(grant)))
+      return c.text("this run attempt already has a grant", 409);
     return c.json({ token, expires: grant.expires, cap: grant.cap });
   });
 
@@ -196,7 +262,8 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     return c.json({ inputs: JSON.parse(x.t.inputs ?? "{}"), spent: x.g.spent, cap: x.g.cap });
   });
 
-  // Only files the prepare job listed, only from Slack, fetched with the bot token the VM never sees.
+  // Only files the prepare job listed, only from Slack, with the bot token the VM never sees.
+  // Redirects are followed by hand, only to Slack's file hosts, and never with the token.
   app.get("/grant/files/:n", async (c) => {
     const x = await lookup(bearer(c.req.header("authorization")));
     if (!x) return c.text("unauthorized", 401);
@@ -204,11 +271,16 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       (JSON.parse(x.t.inputs ?? "{}") as { files?: { url?: string; source?: string }[] }).files ??
       [];
     const f = files[Number(c.req.param("n"))];
-    if (f?.source !== "slack" || !f.url?.startsWith("https://files.slack.com/"))
-      return c.notFound();
-    const res = await fetcher(f.url, {
+    if (f?.source !== "slack" || !f.url || !SLACK_FILE_HOSTS.test(f.url)) return c.notFound();
+    let res = await fetcher(f.url, {
       headers: { authorization: `Bearer ${d.secrets.slackToken}` },
+      redirect: "manual",
     });
+    for (let hops = 0; res.status >= 300 && res.status < 400 && hops < 3; hops++) {
+      const next = res.headers.get("location");
+      if (!next || !SLACK_FILE_HOSTS.test(next)) return c.text("slack file", 502);
+      res = await fetcher(next, { redirect: "manual" });
+    }
     if (!res.ok) return c.text("slack file", 502);
     return new Response(res.body, {
       headers: { "content-type": res.headers.get("content-type") ?? "application/octet-stream" },
@@ -218,22 +290,17 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
   app.post("/grant/upload/file", async (c) => {
     const x = await lookup(bearer(c.req.header("authorization")));
     if (!x?.t.channel || !x.t.thread_ts) return c.text("unauthorized", 401);
-    const length = Number(c.req.header("content-length"));
-    if (!length || length > 8_000_000 || c.req.header("content-type") !== "image/png") {
+    if (Number(c.req.header("content-length")) > 8_000_000)
       return c.text("one PNG up to 8 MB", 400);
-    }
+    const png = new Uint8Array(await c.req.arrayBuffer());
+    if (png.length > 8_000_000 || !PNG_MAGIC.every((b, i) => png[i] === b))
+      return c.text("one PNG up to 8 MB", 400);
     if (!(await d.store.useUpload(x.g.hash))) return c.text("no uploads left", 429);
-    const name = (c.req.query("name") ?? "shot.png").replace(/[^\w.-]/g, "_").slice(0, 60);
     const { upload_url, file_id } = await d.slack.call<{ upload_url: string; file_id: string }>(
       "files.getUploadURLExternal",
-      { filename: name, length: String(length) },
+      { filename: `shot-${x.g.uploads_left}.png`, length: String(png.length) },
     );
-    // Streamed straight through, so the Worker spends no CPU on the bytes.
-    const res = await fetcher(upload_url, {
-      method: "POST",
-      body: c.req.raw.body,
-      headers: { "content-length": String(length) },
-    });
+    const res = await fetcher(upload_url, { method: "POST", body: png });
     return res.ok ? c.json({ file_id }) : c.text("upload failed", 502);
   });
 
@@ -244,66 +311,135 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
     const files = (b.files ?? []).filter((f) => /^F[A-Z0-9]{6,}$/.test(f.id)).slice(0, 6);
     if (!files.length) return c.text("no files", 400);
     await d.slack.call("files.completeUploadExternal", {
-      files: files.map((f) => ({ id: f.id, title: plain(f.title).slice(0, 80) })),
+      files: files.map((f) => ({ id: f.id, title: slackText(String(f.title)).slice(0, 80) })),
       channel_id: x.t.channel,
       thread_ts: x.t.thread_ts,
-      initial_comment: plain(b.comment ?? "").slice(0, 300),
+      initial_comment: slackText(String(b.comment ?? "")).slice(0, 300),
     });
     return c.body(null, 204);
   });
 
-  // ANTHROPIC_BASE_URL for the agent. The real key stays here; spend is metered per grant.
+  // The fix job's hand-off to publish. publish validates it; this only caps the size.
+  app.put("/grant/result", async (c) => {
+    const x = await lookup(bearer(c.req.header("authorization")));
+    if (!x) return c.text("unauthorized", 401);
+    const body = await c.req.text();
+    if (body.length > 256 * 1024) return c.text("result over 256 KB", 413);
+    await d.store.putResult(x.t.id, body);
+    return c.body(null, 204);
+  });
+
+  // ANTHROPIC_BASE_URL for the agent. The real key stays here; spend is reserved, then settled.
   app.post("/anthropic/*", async (c) => {
-    const path = new URL(c.req.url).pathname.replace(/^\/anthropic/, "");
-    if (!ANTHROPIC_PATHS.has(path)) return c.notFound();
+    const url = new URL(c.req.url);
+    const path = url.pathname.replace(/^\/anthropic/, "");
+    if (path !== "/v1/messages" && path !== "/v1/messages/count_tokens") return c.notFound();
     const x = await lookup(c.req.header("x-api-key") ?? bearer(c.req.header("authorization")));
-    const error = (status: 401 | 403, message: string) =>
+    const error = (status: 400 | 401 | 403, message: string) =>
       c.json(
         {
           type: "error",
-          error: { type: status === 401 ? "authentication_error" : "permission_error", message },
+          error: {
+            type:
+              status === 401
+                ? "authentication_error"
+                : status === 400
+                  ? "invalid_request_error"
+                  : "permission_error",
+            message,
+          },
         },
         status,
       );
     if (!x) return error(401, "no valid hotfix grant");
-    if (x.g.spent >= x.g.cap) return error(403, `this job's budget ($${x.g.cap}) is used up`);
+    const target = d.targets.find((t) => t.id === x.t.target);
+    if (!x.t.force && (await d.store.getSetting(`paused:${x.t.target}`)) === "1")
+      return error(403, "the bot is paused");
+
+    const text = await c.req.text();
+    let body: Body;
+    try {
+      body = JSON.parse(text) as Body;
+    } catch {
+      return error(400, "body isn't JSON");
+    }
+    if (typeof body.model !== "string" || !d.proxy.models.includes(body.model))
+      return error(400, "model not allowed");
+    // Only the agent's own tools: no server-side web search, code execution or MCP on the club's key.
+    if (
+      body.mcp_servers ||
+      (body.tools ?? []).some((t) => t.type !== undefined && t.type !== "custom")
+    ) {
+      return error(400, "server tools aren't allowed");
+    }
+    let forward = text;
+    let maxTokens = typeof body.max_tokens === "number" ? body.max_tokens : d.proxy.maxTokens;
+    if (maxTokens > d.proxy.maxTokens) {
+      maxTokens = d.proxy.maxTokens;
+      forward = JSON.stringify({ ...body, max_tokens: maxTokens });
+    }
 
     const headers: Record<string, string> = { "x-api-key": d.secrets.anthropic };
-    for (const h of FORWARD) {
+    for (const h of ["content-type", "anthropic-version", "anthropic-beta", "accept"]) {
       const v = c.req.header(h);
       if (v) headers[h] = v;
     }
-    const upstream = await fetcher(`https://api.anthropic.com${path}${new URL(c.req.url).search}`, {
-      method: "POST",
-      headers,
-      body: c.req.raw.body,
-    });
-    const out = new Headers();
-    for (const h of ["content-type", "request-id", "retry-after"]) {
-      const v = upstream.headers.get(h);
-      if (v) out.set(h, v);
+    const send = () =>
+      fetcher(`https://api.anthropic.com${path}${url.search}`, {
+        method: "POST",
+        headers,
+        body: forward,
+      });
+    if (path !== "/v1/messages") return passThrough(await send());
+
+    const [inp, out] = priceOf(body.model);
+    const reserved = (maxTokens * out + (forward.length / 3) * inp) / 1e6;
+    if (
+      target &&
+      (await d.store.spentToday(target.id)) + reserved > target.budgets.per_day_usd &&
+      !x.t.force
+    ) {
+      return error(403, "today's budget is used up");
     }
-    if (!upstream.body || path !== "/v1/messages")
-      return new Response(upstream.body, { status: upstream.status, headers: out });
-    let settle: (u: Usage) => void = () => {};
-    const usage = new Promise<Usage>((r) => {
-      settle = r;
-    });
+    if (!(await d.store.reserve(x.g.hash, reserved)))
+      return error(
+        403,
+        `this job's budget ($${x.g.cap}) is used up, or two calls are already running`,
+      );
+    let upstream: Response;
+    try {
+      upstream = await send();
+    } catch {
+      await d.store.settle(x.g.hash, reserved, 0);
+      return error(400, "couldn't reach Anthropic");
+    }
+    // Anthropic doesn't bill errors, so those give the whole reservation back.
+    if (!upstream.body || !upstream.ok) {
+      await d.store.settle(x.g.hash, reserved, 0);
+      return passThrough(upstream);
+    }
+    let settle: (cost: number | null) => void = () => {};
     d.defer(
-      usage.then(async (u) => {
-        const cost = usageCost(u);
-        if (cost <= 0) return;
-        await d.store.spendGrant(x.g.hash, cost);
-        await d.store.addCost(x.t.id, x.t.target, cost);
+      new Promise<number | null>((r) => {
+        settle = r;
+      }).then(async (cost) => {
+        const charged = cost ?? reserved;
+        await d.store.settle(x.g.hash, reserved, charged);
+        if (charged > 0) await d.store.addCost(x.t.id, x.t.target, charged);
       }),
     );
-    return new Response(upstream.body.pipeThrough(meter(settle)), {
-      status: upstream.status,
-      headers: out,
-    });
+    return passThrough(
+      upstream,
+      metered(upstream.body, (cost) => settle(cost)),
+    );
   });
 }
 
-// Text from the agent's VM never pings anyone.
-export const plain = (s: string) =>
-  s.replace(/<[!@#][^>]*>/g, "").replace(/@(channel|here|everyone)\b/g, "$1");
+function passThrough(upstream: Response, body: ReadableStream | null = upstream.body) {
+  const out = new Headers();
+  for (const h of ["content-type", "request-id", "retry-after"]) {
+    const v = upstream.headers.get(h);
+    if (v) out.set(h, v);
+  }
+  return new Response(body, { status: upstream.status, headers: out });
+}
