@@ -2,7 +2,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { api, output, post, react, readJson, slack, type Ticket } from "./lib.ts";
+import { slackText } from "@nwplus/hotfix-targets/shared";
+import { api, post, react, readJson, slack, type Ticket } from "./lib.ts";
 import type { Loaded } from "./load.ts";
 import type { Item, OpenTicket } from "./triage.ts";
 
@@ -22,7 +23,7 @@ const LABEL: Record<string, string> = {
   needs_info: "Needs info",
 };
 
-// Where a new ticket starts. Only an auto, unpaused, in-budget site bug starts a job by itself.
+// Where a new ticket starts. Only an auto, unpaused, in-budget site bug gets queued by itself.
 export function startState(kind: string, area: Area, s: State) {
   if (kind === "needs_info") return { state: "needs_info", note: null };
   if (kind !== "site-bug") return { state: "routed", note: null };
@@ -40,6 +41,14 @@ export function startState(kind: string, area: Area, s: State) {
   return { state: "queued", note: null };
 }
 
+const button = (text: string, action_id: string, value: string) => ({
+  type: "button",
+  text: { type: "plain_text", text },
+  action_id,
+  value,
+});
+
+// extra lines are the bot's own text (already escaped where they quote anything).
 export function ticketBlocks(
   t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
   extra: string[],
@@ -53,7 +62,7 @@ export function ticketBlocks(
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `*${LABEL[t.kind] ?? t.kind}* · ${where} · \`${t.id}\`\n> ${t.summary}`,
+        text: `*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}`,
       },
     },
   ];
@@ -64,39 +73,27 @@ export function ticketBlocks(
     blocks.push({
       type: "actions",
       elements: [
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Fix it anyway" },
-          action_id: "fix_anyway",
-          value: t.id,
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Not a bug" },
-          action_id: "not_a_bug",
-          value: t.id,
-        },
+        button("Fix it anyway", "fix_anyway", t.id),
+        button("Not a bug", "not_a_bug", t.id),
       ],
     });
   }
+  if (t.state === "failed")
+    blocks.push({ type: "actions", elements: [button("Retry", "retry", t.id)] });
   return blocks;
 }
 
 function statusText(open: OpenTicket[]) {
   const n = (s: string[]) => open.filter((t) => s.includes(t.state)).length;
-  const prs = n(["pr_open"]);
-  const merged = n(["merged"]);
-  const waiting = n(["queued", "running", "triaged"]);
-  const leads = n(["routed", "needs_info", "claimed"]);
-  return `Right now: ${prs} with a draft PR open, ${merged} merged and waiting on the deploy, ${waiting} being worked on, ${leads} with a person. Fixes go up once their PR is reviewed and merged.`;
+  return `Right now: ${n(["pr_open"])} with a fix ready for review, ${n(["merged"])} merged and waiting on the deploy, ${n(["queued", "running", "triaged"])} being worked on, ${n(["routed", "needs_info", "claimed", "failed"])} with a person. Fixes go up once they're reviewed and merged.`;
 }
 
-// The Slack files behind an item's image indexes (stills from recordings stay in triage).
+// The Slack files behind an item's image indexes.
 export function imageRefs(r: Pick<Loaded, "files">, indexes: number[]) {
   const seen = r.files.filter((f) => f.path);
   return indexes.flatMap((i) => {
     const f = seen[i];
-    return f?.url && !f.name?.endsWith("(still)") ? [{ name: f.name ?? "image", url: f.url }] : [];
+    return f?.url ? [{ name: f.name ?? "image", url: f.url }] : [];
   });
 }
 
@@ -106,27 +103,29 @@ export async function report(dir: string) {
   const open = readJson<OpenTicket[]>(join(dir, "open.json"));
   const target: Target = getTarget(r.target);
   const thread = r.thread_ts ?? r.ts;
-  const queued: string[] = [];
 
   if (target.phase === "frozen") {
     if (t.items.length)
       await post(
         r.channel,
         thread,
-        `${target.name} is archived for the season, so the bot isn't taking fixes for it.`,
+        `${slackText(target.name)} is archived for the season, so the bot isn't taking fixes for it.`,
       );
-    return queued;
+    return;
   }
 
+  // A lead's word in the thread closes or claims a ticket, and only a move that worked gets announced.
   for (const a of t.actions) {
     const ticket = a.ticket ? await api<Ticket>(`/tickets/${a.ticket}`) : null;
     if (!ticket) continue;
     const to = a.action === "close" ? "closed" : "claimed";
-    await api(`/tickets/${ticket.id}`, {
+    const moved = await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
       body: { state: to, claimed_by: to === "claimed" ? r.user : undefined },
-    }).catch(() => null);
-    if (ticket.channel && ticket.thread_ts) {
+    })
+      .then(() => true)
+      .catch(() => false);
+    if (moved && ticket.channel && ticket.thread_ts) {
       await post(
         ticket.channel,
         ticket.thread_ts,
@@ -149,13 +148,19 @@ export async function report(dir: string) {
       message_ts: r.ts,
     })
   ).permalink;
+  // An answer to the bot's question is about the ticket that asked it.
+  let answering = r.ticket ? await api<Ticket>(`/tickets/${r.ticket}`) : null;
+  if (answering?.state !== "needs_info") answering = null;
   let created = 0;
 
-  for (const it of t.items) {
+  for (const [index, it] of t.items.entries()) {
     if (it.kind === "not_site") continue;
+    // A design item the check never got to goes to the leads rather than nowhere.
+    const unchecked = it.kind === "design" && !it.design_reason;
+    if (unchecked) it.kind = "opinion";
     const dupe = it.duplicate_of ? await api<Ticket>(`/tickets/${it.duplicate_of}`) : null;
     const images = imageRefs(r, it.images);
-    if (it.kind === "duplicate" && dupe) {
+    if (it.kind === "duplicate" && dupe && dupe.state !== "needs_info") {
       // Same problem again: its screenshots join the first ticket instead of opening another.
       if (images.length) {
         const also = [
@@ -176,7 +181,7 @@ export async function report(dir: string) {
     const start = startState(it.kind, area, state);
     const fields = {
       area: area.id,
-      kind: it.kind === "needs_info" ? "site-bug" : it.kind,
+      kind: it.kind === "needs_info" || it.kind === "duplicate" ? "site-bug" : it.kind,
       section: it.sections.join(", "),
       device: it.device,
       browser: it.browser,
@@ -185,38 +190,55 @@ export async function report(dir: string) {
       item: JSON.stringify({ ...it, image_files: images }),
       needs_art: it.needs_art ? 1 : 0,
     };
-
-    // An answer to a needs_info question updates that ticket instead of opening another.
-    let ticket: Ticket;
-    if (dupe && dupe.state === "needs_info") {
-      ticket = await api<Ticket>(`/tickets/${dupe.id}`, {
-        method: "PATCH",
-        body: { ...fields, state: start.state },
-      });
-    } else {
-      ticket = await api<Ticket>("/tickets", {
-        method: "POST",
-        body: { ...fields, message_id: r.message_id, target: target.id, state: start.state },
-      });
-      created++;
-    }
-    if (start.state === "queued") queued.push(ticket.id);
-
     const extra = [
-      it.design_reason ? `Design check: ${it.design_reason}` : null,
+      it.design_reason && !unchecked ? `Design check: ${slackText(it.design_reason)}` : null,
+      unchecked ? "Design check unavailable, so this went to the leads" : null,
       it.needs_art ? "Needs art from the designers" : null,
+      images.some((f) => f.name.endsWith("(still)"))
+        ? "This came from a recording. If its still doesn't show the problem, a screenshot helps"
+        : null,
       it.kind === "content" && area.content
-        ? `<@${area.content.owner}> this lives in the CMS (${area.content.cms})`
+        ? `<@${area.content.owner}> this lives in the CMS (${slackText(area.content.cms)})`
         : null,
       start.note,
     ].filter((x): x is string => !!x);
 
+    // The first item of an answer updates the ticket that asked (or the one triage matched it to).
+    const update = answering ?? (dupe?.state === "needs_info" ? dupe : null);
+    if (update) {
+      answering = null;
+      const body = { ...fields, ...(start.state === update.state ? {} : { state: start.state }) };
+      const ticket = await api<Ticket>(`/tickets/${update.id}`, { method: "PATCH", body });
+      if (update.channel && update.thread_ts)
+        await post(
+          update.channel,
+          update.thread_ts,
+          "Thanks, that's enough to go on.",
+          ticketBlocks(ticket, extra, link),
+        );
+      continue;
+    }
+
+    // Keyed on the message and the item's place in it, so a re-run finds what it made last time.
+    const ticket = await api<Ticket & { created: boolean }>("/tickets", {
+      method: "POST",
+      body: {
+        ...fields,
+        ticket_key: `${r.message_id}#${index}`,
+        message_id: r.message_id,
+        target: target.id,
+        state: start.state,
+      },
+    });
+    if (!ticket.created && ticket.post_ts) continue;
+    created++;
+
     if (it.kind === "needs_info") {
-      // Ask where the reporter is; the answer comes back through triage with this as context.
+      // Ask where the reporter is; the answer comes back through triage, tied to this ticket.
       const q = await post(
         r.channel,
         thread,
-        it.question ?? "Which section is this, and on what screen?",
+        slackText(it.question ?? "Which section is this, and on what screen?"),
       );
       await api(`/tickets/${ticket.id}`, {
         method: "PATCH",
@@ -224,20 +246,12 @@ export async function report(dir: string) {
       });
       continue;
     }
-    if (dupe && dupe.state === "needs_info" && dupe.channel && dupe.thread_ts) {
-      await post(
-        dupe.channel,
-        dupe.thread_ts,
-        "Thanks, that's enough to go on.",
-        ticketBlocks(ticket, extra, link),
-      );
-      continue;
-    }
     // A single report posted in the hotfix channel keeps its own thread; anything else gets a post.
     const single = topLevelHere && reportable.length === 1;
+    const fallback = slackText(ticket.summary);
     const posted = single
-      ? await post(r.channel, r.ts, ticket.summary, ticketBlocks(ticket, extra, null))
-      : await post(hotfix, null, ticket.summary, ticketBlocks(ticket, extra, link));
+      ? await post(r.channel, r.ts, fallback, ticketBlocks(ticket, extra, null))
+      : await post(hotfix, null, fallback, ticketBlocks(ticket, extra, link));
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
       body: single
@@ -248,13 +262,10 @@ export async function report(dir: string) {
 
   if (created) await react(r.channel, r.ts, "robot_face");
   await api(`/messages/${encodeURIComponent(r.message_id)}/triaged`, { method: "POST" });
-  return queued;
 }
 
 if (import.meta.main) {
   const dir = process.argv[2];
   if (!dir) throw new Error("usage: report.ts <dir>");
-  const queued = existsSync(join(dir, "items.json")) ? await report(dir) : [];
-  output("fix", JSON.stringify(queued));
-  console.log(`${queued.length} tickets queued for a fix`);
+  if (existsSync(join(dir, "items.json"))) await report(dir);
 }
