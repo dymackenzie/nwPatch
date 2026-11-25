@@ -80,14 +80,10 @@ describe("workflow secrets", () => {
     expect(holders).toEqual([`ticket.yml:${PLAN_JOB}:${PLAN_ENV}`]);
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
     expect(untrustedJobsWithSecrets(ticket).untrusted).toEqual(["fix", PLAN_JOB]);
-    // One run at a time per person's plan.
-    expect(ticket.jobs[PLAN_JOB]?.concurrency).toMatchObject({ group: PLAN_ENV });
-    // Nothing a caller controls (the dispatch payload, inputs) reaches the environment or the group.
-    const plan = JSON.stringify([
-      ticket.jobs[PLAN_JOB]?.environment,
-      ticket.jobs[PLAN_JOB]?.concurrency,
-      ticket.jobs[PLAN_JOB]?.if,
-    ]);
+    // No per-plan concurrency group: the Worker's limit of 3 covers API and plan runs together.
+    expect(ticket.jobs[PLAN_JOB]?.concurrency).toBeUndefined();
+    // Nothing a caller controls (the dispatch payload, inputs) reaches the environment.
+    const plan = JSON.stringify([ticket.jobs[PLAN_JOB]?.environment, ticket.jobs[PLAN_JOB]?.if]);
     expect(plan).not.toMatch(/client_payload|inputs\./);
     const fromPayload = structuredClone(ticket);
     (fromPayload.jobs[PLAN_JOB] as Record<string, unknown>).environment = [

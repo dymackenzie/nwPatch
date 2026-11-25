@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { usageLimit } from "../src/agent.ts";
 import { prepare } from "../src/fix.ts";
 import { ask } from "../src/model.ts";
-import { identity, publish } from "../src/publish.ts";
+import { identity, publish, resetText } from "../src/publish.ts";
 import { report } from "../src/report.ts";
 import { watch } from "../src/watch.ts";
 
@@ -401,6 +402,92 @@ describe("publish", () => {
       error: ".github/x.yml is a dot path",
     });
     expect(sent("POST", /api\.github\.com/)).toEqual([]);
+  });
+
+  const limited = (resets: string | null) =>
+    new Response(
+      JSON.stringify({
+        patch: "",
+        summary: "",
+        agent_ok: false,
+        agent_error: "usage limit",
+        agent_limit: { resets },
+        gate_ok: false,
+        gate_reasons: [],
+      }),
+    );
+
+  it("leaves a fix waiting with the buttons when the presser's plan hits its limit", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({
+        state: "running",
+        branch: "hotfix/x-abc123",
+        inputs,
+        auth: "subscription",
+        plan_owner: "U0OWNER002",
+      }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => limited("epoch:1764612000"));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("POST", /users\.info/, () => ({ ok: true, user: { profile: { display_name: "Sam" } } }));
+    await publish("abc123", checkout());
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
+      state: "routed",
+      error: "usage limit",
+    });
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.text).toBe(
+      "Sam's Claude plan hit its usage limit. It resets <!date^1764612000^{date_short_pretty} at {time}|later>. Press again later, or use your own plan.",
+    );
+    expect(msg?.blocks).toContain("fix_subscription");
+    expect(msg?.blocks).toContain("fix_anyway");
+  });
+
+  it("puts a follow-up back on its PR with the follow-up button, and quotes the reset words escaped", async () => {
+    const followInputs = JSON.stringify({ mode: "followup", base: "nwhacks2027_dev", hashes: [] });
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({
+        state: "running",
+        branch: "hotfix/x-abc123",
+        pr_number: 5,
+        inputs: followInputs,
+        auth: "subscription",
+        plan_owner: "U0OWNER002",
+      }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => limited("3pm <!here>"));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("POST", /users\.info/, () => ({ ok: true, user: { real_name: "Sam Lee" } }));
+    await publish("abc123", checkout());
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
+      state: "pr_open",
+      error: "usage limit",
+    });
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.text).toContain("It resets 3pm &lt;!here&gt;.");
+    expect(msg?.blocks).toContain("followup_subscription");
+  });
+
+  it("treats a limit on an API run as an ordinary failure", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", inputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => limited(null));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    await publish("abc123", checkout());
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ state: "failed" });
+  });
+
+  it("reads Claude Code's limit messages, with and without a reset time", () => {
+    expect(usageLimit("Claude AI usage limit reached|1764612000")).toEqual({
+      resets: "epoch:1764612000",
+    });
+    expect(usageLimit("You've hit your limit · resets 3pm (America/Vancouver)")).toEqual({
+      resets: "3pm (America/Vancouver)",
+    });
+    expect(usageLimit("Usage limit reached for today")).toEqual({ resets: null });
+    expect(usageLimit("TypeError: cannot read property of undefined")).toBeNull();
+    expect(resetText(null)).toBe("");
   });
 
   it("commits as the App's bot user, looked up by slug", async () => {
