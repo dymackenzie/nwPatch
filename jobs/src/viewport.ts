@@ -28,23 +28,42 @@ export const PHONE: Viewport = { width: 393, height: 852 };
 export const HALF: Viewport = { width: 760, height: 900 };
 export const LAPTOP: Viewport = { width: 1440, height: 900 };
 
+// A known full-screen screenshot, portrait or (for phones) landscape.
 export function fromScreenshot(w?: number | null, h?: number | null): Viewport | null {
   if (!w || !h) return null;
   for (const [sw, sh, scale] of SCREENS) {
     if (sw === w && sh === h)
       return { width: Math.round(w / scale), height: Math.round(h / scale) };
+    if (sw < sh && sw === h && sh === w)
+      return { width: Math.round(w / scale), height: Math.round(h / scale) };
   }
   return null;
 }
 
-export function fromWords(words: string | null | undefined, device: Device): Viewport | null {
+type Size = { w?: number | null; h?: number | null };
+
+// Words that name a size outright. They beat any screenshot: "half screen" with a full-display
+// screenshot attached means the reporter shrank the window. A WxH equal to an attached image's
+// own pixel size is the image's size, not the viewport, so it's ignored.
+export function explicitWords(
+  words: string | null | undefined,
+  device: Device,
+  images: Size[] = [],
+): Viewport | null {
   const t = (words ?? "").toLowerCase();
-  const exact = t.match(/\b(\d{3,4})\s*(?:x|×|by)\s*(\d{3,4})\b/);
-  if (exact) return { width: Number(exact[1]), height: Number(exact[2]) };
+  for (const m of t.matchAll(/\b(\d{3,4})\s*(?:x|×|by)\s*(\d{3,4})\b/g)) {
+    const [w, h] = [Number(m[1]), Number(m[2])];
+    if (!images.some((i) => i.w === w && i.h === h)) return { width: w, height: h };
+  }
   const px = t.match(/\b(\d{3,4})\s*px\b/);
   if (px)
     return { width: Number(px[1]), height: device === "phone" ? PHONE.height : LAPTOP.height };
   if (/half|split|side by side|narrow|small window|resiz/.test(t)) return HALF;
+  return null;
+}
+
+export function genericWords(words: string | null | undefined, device: Device): Viewport | null {
+  const t = (words ?? "").toLowerCase();
   if (/phone|mobile|iphone|android/.test(t) || device === "phone") return PHONE;
   if (device === "tablet" || /ipad|tablet/.test(t)) return { width: 820, height: 1180 };
   if (
@@ -56,17 +75,26 @@ export function fromWords(words: string | null | undefined, device: Device): Vie
   return null;
 }
 
+export const fromWords = (words: string | null | undefined, device: Device) =>
+  explicitWords(words, device) ?? genericWords(words, device);
+
+// Explicit size words, then a known device's full screenshot, then generic words.
 export function inferViewport(
-  images: { w?: number | null; h?: number | null }[],
+  images: Size[],
   words: string | null | undefined,
   device: Device,
 ): Viewport | null {
+  const explicit = explicitWords(words, device, images);
+  if (explicit) return explicit;
   for (const i of images) {
     const v = fromScreenshot(i.w, i.h);
     if (v) return v;
   }
-  return fromWords(words, device);
+  return genericWords(words, device);
 }
+
+export const defaultViewport = (device: string | null | undefined): Viewport =>
+  device === "phone" ? PHONE : device === "tablet" ? { width: 820, height: 1180 } : LAPTOP;
 
 export const viewportString = (v: Viewport | null) => (v ? `${v.width}x${v.height}` : null);
 export function parseViewport(s: string | null | undefined): Viewport | null {
