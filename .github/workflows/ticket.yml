@@ -1,0 +1,217 @@
+name: ticket
+
+# Dispatched by the Worker with ids only. Report text and images are fetched inside the job,
+# and each secret appears only in the step that needs it.
+on:
+  repository_dispatch:
+    types: [triage, fix, followup]
+  workflow_dispatch:
+    inputs:
+      message_id:
+        description: Message id to triage (channel-ts)
+        required: false
+      ticket_id:
+        description: Ticket id to fix
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: ticket-${{ github.event.client_payload.message_id || github.event.client_payload.ticket_id || inputs.message_id || inputs.ticket_id }}
+  cancel-in-progress: false
+
+env:
+  WORKER_URL: ${{ vars.WORKER_URL }}
+  REPORT: ${{ github.workspace }}/../report
+  CLAUDE_CODE_VERSION: 2.1.321
+
+jobs:
+  triage:
+    if: github.event.action == 'triage' || inputs.message_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      fix: ${{ steps.report.outputs.fix }}
+    env:
+      MESSAGE_ID: ${{ github.event.client_payload.message_id || inputs.message_id }}
+    steps:
+      - name: Check the id
+        run: '[[ "$MESSAGE_ID" =~ ^[A-Z0-9]+-[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Load
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+        run: node jobs/src/load.ts "$MESSAGE_ID" "$REPORT"
+      - name: Triage
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: node jobs/src/triage.ts "$REPORT"
+      - name: Browsers for the frame crop
+        run: pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+      - name: Frames
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
+        run: node jobs/src/frames.ts ensure "$REPORT"
+      - name: Design check
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: node jobs/src/design-check.ts "$REPORT"
+      - name: Tickets, posts and reactions
+        id: report
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+        run: node jobs/src/report.ts "$REPORT"
+
+  # One run per ticket, so each fix has its own outputs and its own concurrency group.
+  start-fixes:
+    needs: triage
+    if: needs.triage.outputs.fix != '' && needs.triage.outputs.fix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      FIX: ${{ needs.triage.outputs.fix }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          for id in $(jq -r '.[]' <<< "$FIX"); do
+            [[ "$id" =~ ^[a-z0-9]{6}$ ]] && gh workflow run ticket.yml --repo "$GITHUB_REPOSITORY" -f ticket_id="$id"
+          done
+
+  # The agent's VM. After the agent starts, nothing here holds a Slack, GitHub or API secret:
+  # screenshots go through the Worker's one-ticket relay and the patch leaves as a job output.
+  fix:
+    if: github.event.action == 'fix' || github.event.action == 'followup' || inputs.ticket_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      go: ${{ steps.prepare.outputs.go }}
+      repo: ${{ steps.prepare.outputs.repo }}
+      repo_name: ${{ steps.prepare.outputs.repo_name }}
+      ref: ${{ steps.prepare.outputs.ref }}
+      base: ${{ steps.prepare.outputs.base }}
+      result: ${{ steps.send.outputs.result }}
+    env:
+      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
+      FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
+    steps:
+      - name: Check the ids
+        run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] && [[ -z "$FOLLOWUP_TS" || "$FOLLOWUP_TS" =~ ^[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Prepare (checks, images, frame)
+        id: prepare
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          FIGMA_TOKEN: ${{ secrets.FIGMA_TOKEN }}
+        run: |
+          pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          node jobs/src/fix.ts prepare "$TICKET_ID" "$REPORT" $FOLLOWUP_TS
+      # Public target repos need no token to read; private ones need actions-private (not built).
+      - name: Check out the target
+        if: steps.prepare.outputs.go == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.prepare.outputs.repo }}
+          ref: ${{ steps.prepare.outputs.ref }}
+          path: target
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Fetch the base for the diff
+        if: steps.prepare.outputs.go == 'true'
+        env:
+          BASE: ${{ steps.prepare.outputs.base }}
+        run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+      - name: Agent
+        if: steps.prepare.outputs.go == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          FIREBASE_DEV_WEB_CONFIG: ${{ secrets.FIREBASE_DEV_WEB_CONFIG }}
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+        run: |
+          npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" > /dev/null
+          node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: Gate
+        if: steps.prepare.outputs.go == 'true'
+        run: node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
+      - name: Screenshots to the ticket thread
+        id: send
+        if: always() && steps.prepare.outputs.go == 'true'
+        run: node jobs/src/fix.ts send "$REPORT"
+
+  # A fresh VM: applies the patch, gates it again and opens the draft PR. It never runs the patched code.
+  publish:
+    needs: fix
+    if: always() && needs.fix.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: App token
+        id: app
+        if: vars.HOTFIX_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.fix.outputs.repo_name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.fix.outputs.repo }}
+          ref: ${{ needs.fix.outputs.ref }}
+          path: target
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Fetch the base for the gate
+        env:
+          BASE: ${{ needs.fix.outputs.base }}
+        run: git -C target fetch --depth=50 origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+      - name: Publish
+        env:
+          RESULT: ${{ needs.fix.outputs.result }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          # The App token triggers the target's own workflows (preview, CI); the PAT is the fallback.
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          BOT_EMAIL: ${{ vars.HOTFIX_BOT_EMAIL }}
+        run: node jobs/src/publish.ts "$TICKET_ID" "$GITHUB_WORKSPACE/target"
