@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runClaude } from "./model.ts";
 
@@ -15,8 +15,13 @@ export const ALLOWED_TOOLS = [
   "Bash(git diff*)",
 ];
 
+function readGrant(base: NodeJS.ProcessEnv) {
+  const f = base.RUNNER_TEMP ? join(base.RUNNER_TEMP, "hotfix-grant") : "";
+  return f && existsSync(f) ? readFileSync(f, "utf8").trim() : "";
+}
+
 // Only what a build needs. Locally this also keeps the Mac's own env out of the agent.
-export function agentEnv(base: NodeJS.ProcessEnv = process.env) {
+export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGrant(base)) {
   const keep = [
     "PATH",
     "HOME",
@@ -26,13 +31,19 @@ export function agentEnv(base: NodeJS.ProcessEnv = process.env) {
     "RUNNER_TEMP",
     "CI",
     "PLAYWRIGHT_BROWSERS_PATH",
-    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
   ];
   const env: Record<string, string> = {
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
     NEXT_TELEMETRY_DISABLED: "1",
   };
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
+  // In Actions the agent talks to the Worker's Anthropic proxy with this ticket's grant;
+  // the real key never reaches this VM. Locally it uses the logged-in claude CLI instead.
+  if (base.ANTHROPIC_BASE_URL && grant) {
+    env.ANTHROPIC_API_KEY = grant;
+    env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+  }
   // FIREBASE_DEV_WEB_CONFIG holds dotenv lines (or JSON) of public NEXT_PUBLIC_* web config.
   const cfg = base.FIREBASE_DEV_WEB_CONFIG;
   if (cfg) {

@@ -73,7 +73,7 @@ function videoFrames(path: string, dir: string, prefix: string) {
 export async function loadMessage(
   messageId: string,
   dir: string,
-  opts: { wait?: boolean } = {},
+  opts: { wait?: boolean; download?: boolean } = {},
 ): Promise<Loaded | null> {
   const row = await api<{
     channel: string;
@@ -124,15 +124,17 @@ export async function loadMessage(
     }
     if (f.mimetype?.startsWith("image/") && /png|jpe?g|gif|webp/.test(f.mimetype)) {
       const path = join(dir, "images", `${i}${extname(f.name ?? "") || ".png"}`);
-      writeFileSync(path, await slackDownload(url));
+      const download = opts.download !== false;
+      if (download) writeFileSync(path, await slackDownload(url));
       files.push({
-        path,
+        path: download ? path : undefined,
+        url,
         name: f.name,
         mimetype: f.mimetype,
         w: f.original_w ?? null,
         h: f.original_h ?? null,
       });
-    } else if (f.mimetype?.startsWith("video/")) {
+    } else if (f.mimetype?.startsWith("video/") && opts.download !== false) {
       const path = join(dir, "images", `${i}${extname(f.name ?? "") || ".mp4"}`);
       writeFileSync(path, await slackDownload(url));
       for (const still of videoFrames(path, join(dir, "images"), `${i}-still`))

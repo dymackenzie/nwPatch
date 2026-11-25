@@ -47,6 +47,7 @@ export type Ticket = {
   pr_opened_at: string | null;
   preview_url: string | null;
   preview_warned: number;
+  also: string;
   created_at: string;
 };
 

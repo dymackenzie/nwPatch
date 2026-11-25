@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { baseBranch, siteUrl } from "@nwplus/hotfix-targets/helpers";
@@ -7,22 +15,12 @@ import { getTarget } from "@nwplus/hotfix-targets/load";
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { readPng } from "./frame.ts";
-import { FIGMA_LINK, frameFor, loadPack, parseFigmaLink } from "./frames.ts";
+import { cutBand, FIGMA_LINK, loadPack, parseFigmaLink, pickFrame } from "./frames.ts";
 import { changesSince, diffSince, gate, runChecks } from "./gate.ts";
-import {
-  api,
-  need,
-  output,
-  post,
-  readJson,
-  slack,
-  slackDownload,
-  slug,
-  type Ticket,
-  writeJson,
-} from "./lib.ts";
+import { api, need, output, post, readJson, slack, slug, type Ticket, writeJson } from "./lib.ts";
 import { loadMessage } from "./load.ts";
 import { assemblePrompt, type Followup, type PromptTicket } from "./prompt.ts";
+import { measure } from "./shot.ts";
 
 export const branchName = (section: string, summary: string, id: string) =>
   `hotfix/${slug(section, 20)}-${slug(summary, 28)}-${id}`;
@@ -103,7 +101,24 @@ type Job = {
   text: string;
 };
 
-async function prepare(ticketId: string, dir: string, followupTs?: string) {
+// What the prepare job leaves in the Worker for the fix job: data and Slack file links, no bytes.
+export type Inputs = {
+  mode: Job["mode"];
+  ticket: Ticket;
+  base: string;
+  branch: string;
+  repo: string;
+  site_url: string;
+  text: string;
+  thread: Job["thread"];
+  files: { name: string; source: "slack" | "direct"; url: string }[];
+  images: number[];
+  frame: { file: number; label: string; page: boolean; width: number } | null;
+};
+
+// The prepare job: its own VM, never runs the agent or the target's code, so it can hold the
+// Slack, Figma and API secrets. The fix job gets only what this stores.
+async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | null> {
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
@@ -140,47 +155,58 @@ async function prepare(ticketId: string, dir: string, followupTs?: string) {
   }
 
   await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "running" } });
-  const loaded = await loadMessage(ticket.message_id, dir, { wait: false });
+  const tmp = mkdtempSync(join(tmpdir(), "prepare-"));
+  const loaded = await loadMessage(ticket.message_id, tmp, { wait: false, download: false });
   const item = JSON.parse(ticket.item || "{}") as {
-    images?: number[];
+    image_files?: { name: string; url: string }[];
     state?: string | null;
     same_cause?: string | null;
   };
-  const seen = (loaded?.files ?? []).filter((f) => f.path);
-  const images = (item.images ?? []).map((i) => seen[i]?.path).filter((p): p is string => !!p);
+  const files: Inputs["files"] = [];
+  const add = (f: Inputs["files"][number]) => files.push(f) - 1;
+  // The ticket's own screenshots, then any from reports folded into it as duplicates.
+  const also = (
+    JSON.parse(ticket.also || "[]") as { files: { name: string; url: string }[] }[]
+  ).flatMap((a) => a.files);
+  const images = [...(item.image_files ?? []), ...also]
+    .slice(0, 8)
+    .map((f) => add({ name: f.name, source: "slack", url: f.url }));
 
   const thread: Job["thread"] = [];
-  let frame: Job["frame"] = null;
+  let frame: Inputs["frame"] = null;
   if (mode === "followup" && ticket.channel && ticket.thread_ts) {
     const r = await slack<{
       messages: {
-        ts: string;
         user?: string;
         bot_id?: string;
         text?: string;
-        files?: { mimetype?: string; url_private_download?: string; original_w?: number }[];
+        files?: {
+          mimetype?: string;
+          url_private_download?: string;
+          original_w?: number;
+          name?: string;
+        }[];
       }[];
     }>("conversations.replies", { channel: ticket.channel, ts: ticket.thread_ts, limit: 200 });
-    for (const m of r.messages)
-      thread.push({
-        author: m.bot_id
-          ? "the bot"
-          : target.slack.leads.includes(m.user ?? "")
-            ? "lead"
-            : "member",
-        text: m.text ?? "",
-      });
+    for (const m of r.messages) {
+      const author = m.bot_id
+        ? "the bot"
+        : target.slack.leads.includes(m.user ?? "")
+          ? "lead"
+          : "member";
+      thread.push({ author, text: m.text ?? "" });
+    }
     // A frame a designer drops in the thread overrides the pack: an image, or a Figma link.
     const latest = r.messages.filter((m) => !m.bot_id).at(-1);
     const png = latest?.files?.find((f) => f.mimetype === "image/png" && f.url_private_download);
     const figma = latest?.text?.match(FIGMA_LINK)?.[0];
     if (png?.url_private_download) {
-      writeFileSync(join(dir, "frame.png"), await slackDownload(png.url_private_download));
-      frame = {
-        path: join(dir, "frame.png"),
-        width: png.original_w ?? 0,
-        label: "frame from the thread",
-      };
+      const n = add({
+        name: png.name ?? "frame.png",
+        source: "slack",
+        url: png.url_private_download,
+      });
+      frame = { file: n, label: "frame from the thread", page: false, width: png.original_w ?? 0 };
     } else if (figma && process.env.FIGMA_TOKEN) {
       const link = parseFigmaLink(figma);
       if (link?.node) {
@@ -191,49 +217,112 @@ async function prepare(ticketId: string, dir: string, followupTs?: string) {
         const url = res.ok
           ? ((await res.json()) as { images: Record<string, string> }).images[link.node]
           : null;
-        if (url) {
-          writeFileSync(
-            join(dir, "frame.png"),
-            Buffer.from(await (await fetch(url)).arrayBuffer()),
-          );
-          frame = { path: join(dir, "frame.png"), width: 0, label: "frame from the Figma link" };
-        }
+        // Figma's render URL is a short-lived signed link, so the fix job can fetch it directly.
+        if (url)
+          frame = {
+            file: add({ name: "figma.png", source: "direct", url }),
+            label: "frame from the Figma link",
+            page: false,
+            width: 0,
+          };
       }
     }
-    if (frame && !frame.width) frame.width = readPng(frame.path).width;
   }
   if (!frame && ticket.section) {
     const { pack } = await loadPack(target, area);
     const section = ticket.section.split(", ")[0] as string;
-    frame = (
-      await frameFor(
-        pack,
-        { section, device: ticket.device ?? "unknown", state: item.state },
-        siteUrl(target, area),
-        join(dir, "frame.png"),
-      )
-    ).frame;
+    const picked = pickFrame(
+      pack,
+      section,
+      ticket.device === "phone" ? "phone" : "desktop",
+      item.state,
+    );
+    if (picked?.file.url) {
+      const n = add({ name: picked.file.name, source: "slack", url: picked.file.url });
+      frame = { file: n, label: picked.label, page: picked.page, width: picked.file.width };
+    }
   }
 
-  const base = baseBranch(target);
   const branch =
     ticket.branch ??
     branchName(item.same_cause ?? ticket.section ?? "site", ticket.summary, ticket.id);
-  // Both settled here, before the agent runs: publish trusts the ticket, not the agent's VM.
+  // Settled here, before the agent runs: publish trusts the ticket, not the agent's VM.
   if (!ticket.branch) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { branch } });
-  const { token } = await api<{ token: string }>(`/tickets/${ticket.id}/upload-token`, {
-    method: "POST",
-  });
-  writeFileSync(join(process.env.RUNNER_TEMP ?? dir, "upload-token"), token);
-  const job: Job = {
+  const inputs: Inputs = {
     mode,
-    ticket,
-    base,
+    ticket: { ...ticket, branch },
+    base: baseBranch(target),
     branch,
+    repo: target.repo,
+    site_url: siteUrl(target, area),
+    text: loaded?.text ?? ticket.summary,
+    thread,
+    files,
     images,
     frame,
-    thread,
-    text: loaded?.text ?? ticket.summary,
+  };
+  await api(`/tickets/${ticket.id}/inputs`, { method: "PUT", body: inputs });
+  return inputs;
+}
+
+const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
+
+// The fix job, which holds no secrets: trade the run's OIDC token for this ticket's grant, then
+// pull the inputs and files through the Worker and cut the frame's band locally.
+async function fetchInputs(ticketId: string, dir: string) {
+  const worker = need("WORKER_URL");
+  const oidc = await fetch(`${need("ACTIONS_ID_TOKEN_REQUEST_URL")}&audience=hotfix-bot`, {
+    headers: { authorization: `Bearer ${need("ACTIONS_ID_TOKEN_REQUEST_TOKEN")}` },
+  });
+  if (!oidc.ok) throw new Error(`oidc ${oidc.status}`);
+  const { value } = (await oidc.json()) as { value: string };
+  const ex = await fetch(`${worker}/oidc/exchange`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${value}`, "content-type": "application/json" },
+    body: JSON.stringify({ ticket_id: ticketId }),
+  });
+  if (!ex.ok) throw new Error(`exchange ${ex.status}`);
+  const { token } = (await ex.json()) as { token: string };
+  writeFileSync(grantFile(), token, { mode: 0o600 });
+
+  const auth = { authorization: `Bearer ${token}` };
+  const { inputs } = (await (await fetch(`${worker}/grant/inputs`, { headers: auth })).json()) as {
+    inputs: Inputs;
+  };
+  mkdirSync(join(dir, "images"), { recursive: true });
+  const paths: string[] = [];
+  for (const [n, f] of inputs.files.entries()) {
+    const res =
+      f.source === "slack"
+        ? await fetch(`${worker}/grant/files/${n}`, { headers: auth })
+        : await fetch(f.url);
+    const path = join(dir, "images", `${n}-${basename(f.name).replace(/[^\w.-]/g, "_")}`);
+    if (res.ok) writeFileSync(path, Buffer.from(await res.arrayBuffer()));
+    paths.push(res.ok ? path : "");
+  }
+  let frame: Job["frame"] = null;
+  const fp = inputs.frame ? paths[inputs.frame.file] : "";
+  if (inputs.frame && fp) {
+    const width = inputs.frame.width || readPng(fp).width;
+    const bounds = inputs.frame.page
+      ? await measure({
+          url: inputs.site_url,
+          viewport: { width, height: 900 },
+          section: (inputs.ticket.section ?? "").split(", ")[0],
+        })
+      : null;
+    cutBand(fp, inputs.frame.page, bounds?.found ? bounds : null, join(dir, "frame.png"));
+    frame = { path: join(dir, "frame.png"), width, label: inputs.frame.label };
+  }
+  const job: Job = {
+    mode: inputs.mode,
+    ticket: inputs.ticket,
+    base: inputs.base,
+    branch: inputs.branch,
+    images: inputs.images.map((n) => paths[n] ?? "").filter(Boolean),
+    frame,
+    thread: inputs.thread,
+    text: inputs.text,
   };
   writeJson(join(dir, "job.json"), job);
   return job;
@@ -253,7 +342,7 @@ const toPrompt = (j: Job): PromptTicket => ({
 
 // Screenshots go to the ticket thread through the Worker's relay, since this VM has no Slack token.
 async function send(dir: string, job: Job) {
-  const token = readFileSync(join(process.env.RUNNER_TEMP ?? dir, "upload-token"), "utf8").trim();
+  const token = readFileSync(grantFile(), "utf8").trim();
   const url = need("WORKER_URL");
   const { shots, summary } = collect(dir);
   const [main] = shotPairs(shots, job.ticket.viewport);
@@ -266,11 +355,11 @@ async function send(dir: string, job: Job) {
   for (const f of set) {
     const body = readFileSync(f.path);
     const res = await fetch(
-      `${url}/upload/${job.ticket.id}/file?name=${encodeURIComponent(basename(f.path))}`,
+      `${url}/grant/upload/file?name=${encodeURIComponent(basename(f.path))}`,
       {
         method: "POST",
         headers: {
-          authorization: `Upload ${token}`,
+          authorization: `Bearer ${token}`,
           "content-type": "image/png",
           "content-length": String(body.length),
         },
@@ -281,9 +370,9 @@ async function send(dir: string, job: Job) {
       files.push({ id: ((await res.json()) as { file_id: string }).file_id, title: f.title });
   }
   if (files.length) {
-    await fetch(`${url}/upload/${job.ticket.id}/complete`, {
+    await fetch(`${url}/grant/upload/complete`, {
       method: "POST",
-      headers: { authorization: `Upload ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({
         files,
         comment: `${job.frame ? "Design / " : ""}Before / After at ${main?.size ?? "the report's size"}`,
@@ -294,9 +383,9 @@ async function send(dir: string, job: Job) {
 }
 
 if (import.meta.main) {
-  const [cmd, a, b, c] = process.argv.slice(2);
-  if (cmd === "prepare" && a && b) {
-    const job = await prepare(a, b, c).catch(async (e: unknown) => {
+  const [cmd, a, b] = process.argv.slice(2);
+  if (cmd === "prepare" && a) {
+    const inputs = await prepare(a, b).catch(async (e: unknown) => {
       // Don't leave it stuck in running; failed has a Retry button.
       await api(`/tickets/${a}`, {
         method: "PATCH",
@@ -304,14 +393,18 @@ if (import.meta.main) {
       }).catch(() => null);
       throw e;
     });
-    output("go", job ? "true" : "false");
-    if (job) {
-      const repo = getTarget(job.ticket.target).repo;
-      output("repo", repo);
-      output("repo_name", repo.split("/")[1] as string);
-      output("ref", job.mode === "followup" ? job.branch : job.base);
-      output("base", job.base);
+    output("go", inputs ? "true" : "false");
+    if (inputs) {
+      output("repo", inputs.repo);
+      output("repo_name", inputs.repo.split("/")[1] as string);
+      output("ref", inputs.mode === "followup" ? inputs.branch : inputs.base);
+      output("base", inputs.base);
     }
+  } else if (cmd === "fetch" && a && b) {
+    const job = await fetchInputs(a, b);
+    console.log(
+      `fetched ${job.images.length} images${job.frame ? ` and the ${job.frame.label} frame` : ""}`,
+    );
   } else if ((cmd === "agent" || cmd === "gate" || cmd === "send") && a && (b || cmd === "send")) {
     const dir = a;
     const job = readJson<Job>(join(dir, "job.json"));
@@ -385,7 +478,7 @@ if (import.meta.main) {
     }
   } else {
     console.error(
-      "usage: fix.ts prepare <ticket> <dir> [followup ts] | agent <dir> <checkout> | gate <dir> <checkout> | send <dir>",
+      "usage: fix.ts prepare <ticket> [followup ts] | fetch <ticket> <dir> | agent <dir> <checkout> | gate <dir> <checkout> | send <dir>",
     );
     process.exit(1);
   }

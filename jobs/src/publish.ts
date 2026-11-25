@@ -83,8 +83,6 @@ async function publish(ticketId: string, checkout: string, result: Result) {
   const thread = t.channel && t.thread_ts ? { channel: t.channel, ts: t.thread_ts } : null;
   const say = (text: string, blocks?: unknown[]) =>
     thread ? post(thread.channel, thread.ts, text, blocks) : null;
-  const cost = Math.min(Math.max(Number(result.cost) || 0, 0), target.budgets.per_job_usd * 2);
-  if (cost) await api(`/tickets/${t.id}`, { method: "PATCH", body: { add_cost_usd: cost } });
 
   // A lead may have claimed or closed it while the agent ran.
   if (t.state !== "running")
