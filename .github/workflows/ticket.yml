@@ -77,7 +77,6 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          SUBSCRIPTION_OWNER: ${{ vars.SUBSCRIPTION_OWNER }}
         run: node jobs/src/report.ts "$REPORT"
 
   # A designer posted a frame on a design call: check the report against it. No agent, no target code.
@@ -127,6 +126,7 @@ jobs:
       base: ${{ steps.prepare.outputs.base }}
       build_env: ${{ steps.prepare.outputs.build_env }}
       auth: ${{ steps.prepare.outputs.auth }}
+      plan_owner: ${{ steps.prepare.outputs.plan_owner }}
     env:
       TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
       FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
@@ -148,7 +148,6 @@ jobs:
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
-          SUBSCRIPTION_OWNER: ${{ vars.SUBSCRIPTION_OWNER }}
         run: node jobs/src/fix.ts prepare "$TICKET_ID" $FOLLOWUP_TS
 
   # The agent's VM. It runs the agent and the target's build, and any step with sudo can read
@@ -207,19 +206,20 @@ jobs:
         if: always()
         run: node jobs/src/fix.ts send "$REPORT"
 
-  # A run on the plan owner's Claude plan, started only by their own button press (prepare checked
-  # the press). The token is this job's one secret, from an environment limited to main. Claude
-  # Code and the target's build run as a separate user with no sudo, so they can't read it from
-  # the runner's memory, and that user's traffic is limited to the target file's allowlist.
+  # A run on a lead's own Claude plan, started only by their own button press. prepare checked the
+  # press with the Worker and output whose it was; that output, and nothing from the dispatch, names
+  # the environment holding their token (limited to main). Claude Code and the target's build run
+  # as a separate user with no sudo, so they can't read it from the runner's memory, and that
+  # user's traffic is limited to the target file's allowlist.
   fix-subscription:
     needs: prepare
-    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth == 'subscription'
+    if: needs.prepare.outputs.go == 'true' && needs.prepare.outputs.auth == 'subscription' && needs.prepare.outputs.plan_owner != ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: claude-subscription
-    # The owner's own plan limits, so one at a time.
+    environment: claude-plan-${{ needs.prepare.outputs.plan_owner }}
+    # One run at a time on each person's plan; different people's plans run side by side.
     concurrency:
-      group: claude-subscription
+      group: claude-plan-${{ needs.prepare.outputs.plan_owner }}
       cancel-in-progress: false
     permissions:
       contents: read
