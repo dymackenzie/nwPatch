@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars
+*.gen.json
+screenshots/
+fixtures/local/
+.env
+.env.*
+*.pem
+.DS_Store

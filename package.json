@@ -1,0 +1,23 @@
+{
+  "name": "nwplus-hotfix-bot",
+  "private": true,
+  "description": "Slack bot that turns QA feedback on nwPlus sites into draft PRs.",
+  "packageManager": "pnpm@11.28.11",
+  "engines": {
+    "node": ">=24"
+  },
+  "type": "module",
+  "scripts": {
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "local": "node jobs/src/local.ts",
+    "triage:fixture": "node jobs/src/triage-fixture.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.5",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "typescript": "~5.9.3"
+  }
+}

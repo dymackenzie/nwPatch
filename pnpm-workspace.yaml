@@ -1,0 +1,9 @@
+packages:
+  - worker
+  - jobs
+  - targets
+
+allowBuilds:
+  esbuild: true
+  workerd: true
+  sharp: false
