@@ -49,10 +49,25 @@ const button = (text: string, action_id: string, value: string) => ({
 });
 
 // extra lines are the bot's own text (already escaped where they quote anything).
+// The plan owner's display name, when fixing on a Claude plan is turned on.
+export async function planOwner() {
+  const id = process.env.SUBSCRIPTION_OWNER;
+  if (!id) return undefined;
+  const { user } = await slack<{
+    user: { real_name?: string; profile?: { display_name?: string } };
+  }>("users.info", { user: id });
+  return user.profile?.display_name || user.real_name || "the owner";
+}
+
+export const planButton = (owner: string, id: string) =>
+  button(`Fix with ${slackText(owner)}'s plan`.slice(0, 75), "fix_subscription", id);
+
+// plan: the owner's name, which adds the button only they can press to run the fix on their plan.
 export function ticketBlocks(
   t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
   extra: string[],
   link: string | null,
+  plan?: string,
 ) {
   const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
     .filter(Boolean)
@@ -69,17 +84,16 @@ export function ticketBlocks(
   const context = [...extra, link ? `<${link}|Source message>` : null].filter(Boolean);
   if (context.length)
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: context.join(" · ") }] });
-  if (t.state === "routed" || t.state === "triaged") {
-    blocks.push({
-      type: "actions",
-      elements: [
-        button("Fix it anyway", "fix_anyway", t.id),
-        button("Not a bug", "not_a_bug", t.id),
-      ],
-    });
-  }
-  if (t.state === "failed")
-    blocks.push({ type: "actions", elements: [button("Retry", "retry", t.id)] });
+  const actions: unknown[] = [];
+  if (t.state === "routed" || t.state === "triaged")
+    actions.push(
+      button("Fix it anyway", "fix_anyway", t.id),
+      button("Not a bug", "not_a_bug", t.id),
+    );
+  if (t.state === "failed") actions.push(button("Retry", "retry", t.id));
+  if (plan && ["routed", "triaged", "queued", "failed"].includes(t.state))
+    actions.push(planButton(plan, t.id));
+  if (actions.length) blocks.push({ type: "actions", elements: actions });
   return blocks;
 }
 
@@ -142,6 +156,7 @@ export async function report(dir: string) {
   const hotfix = target.slack.channels[0] as string;
   const topLevelHere = !r.thread_ts && target.slack.channels.includes(r.channel);
   const reportable = t.items.filter((it) => it.kind !== "duplicate" && it.kind !== "not_site");
+  const plan = await planOwner();
   const link = (
     await slack<{ permalink: string }>("chat.getPermalink", {
       channel: r.channel,
@@ -214,7 +229,7 @@ export async function report(dir: string) {
           update.channel,
           update.thread_ts,
           "Thanks, that's enough to go on.",
-          ticketBlocks(ticket, extra, link),
+          ticketBlocks(ticket, extra, link, plan),
         );
       continue;
     }
@@ -250,8 +265,8 @@ export async function report(dir: string) {
     const single = topLevelHere && reportable.length === 1;
     const fallback = slackText(ticket.summary);
     const posted = single
-      ? await post(r.channel, r.ts, fallback, ticketBlocks(ticket, extra, null))
-      : await post(hotfix, null, fallback, ticketBlocks(ticket, extra, link));
+      ? await post(r.channel, r.ts, fallback, ticketBlocks(ticket, extra, null, plan))
+      : await post(hotfix, null, fallback, ticketBlocks(ticket, extra, link, plan));
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
       body: single

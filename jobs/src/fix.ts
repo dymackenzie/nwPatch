@@ -22,6 +22,7 @@ import {
   api,
   need,
   output,
+  post,
   readJson,
   slack,
   slackDownload,
@@ -31,6 +32,7 @@ import {
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
 import { assemblePrompt, type Followup, type PromptTicket } from "./prompt.ts";
+import { planButton, planOwner } from "./report.ts";
 import { measure } from "./shot.ts";
 
 export const branchName = (section: string, summary: string, id: string) =>
@@ -166,7 +168,13 @@ type ThreadMessage = {
 // The prepare job: its own VM, never runs the agent or the target's code, so it can hold the
 // Slack, Figma and API secrets. The fix job gets only what this stores. A blocked ticket is
 // marked failed with the reason, and the Worker posts it with a Retry button.
-export async function prepare(ticketId: string, followupTs?: string): Promise<Inputs | null> {
+// auth subscription: a run on the plan owner's Claude plan. It only goes ahead if the Worker has an
+// unused press of the owner's button for this ticket, so a hand-made dispatch can't use the token.
+export async function prepare(
+  ticketId: string,
+  followupTs?: string,
+  auth = "api",
+): Promise<Inputs | null> {
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
@@ -175,12 +183,33 @@ export async function prepare(ticketId: string, followupTs?: string): Promise<In
   const mode = followupTs ? "followup" : "fix";
   const fail = (error: string) =>
     api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "failed", error } });
+  const plan = auth === "subscription";
+  if (plan) {
+    const claimed =
+      ticket.auth === "subscription" &&
+      (await api(`/tickets/${ticket.id}/claim-press`, {
+        method: "POST",
+        body: { run_id: need("GITHUB_RUN_ID"), kind: mode },
+      })
+        .then(() => true)
+        .catch(() => false));
+    if (!claimed) {
+      if (ticket.channel && ticket.thread_ts)
+        await post(
+          ticket.channel,
+          ticket.thread_ts,
+          "A run on the owner's plan was asked for without their press, so it didn't start.",
+        );
+      return null;
+    }
+  }
 
   if (mode === "fix") {
     if (ticket.state !== "queued") return null;
     // Never a second PR for the same ticket: previews are capped at 50 channels per site.
     if (ticket.pr_number) return null;
-    const forced = ticket.force === 1;
+    // The owner's press counts like Fix it anyway, and the dollar caps don't apply to their plan.
+    const forced = ticket.force === 1 || plan;
     const s = await api<{ paused: boolean; spent_today: number; per_day_usd: number }>(
       `/state/${target.id}`,
     );
@@ -190,6 +219,19 @@ export async function prepare(ticketId: string, followupTs?: string): Promise<In
       (!forced && s.paused && "the bot is paused") ||
       (!forced && s.spent_today >= s.per_day_usd && "today's budget is used up") ||
       (target.phase === "frozen" && "the site is archived");
+    const owner = await planOwner();
+    if (blocked && owner && blocked === "today's budget is used up") {
+      // With a plan owner set, a ticket the API budget can't cover waits for their button.
+      await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
+      const text = `Not starting on the API: ${blocked}.`;
+      if (ticket.channel && ticket.thread_ts) {
+        await post(ticket.channel, ticket.thread_ts, text, [
+          { type: "section", text: { type: "mrkdwn", text } },
+          { type: "actions", elements: [planButton(owner, ticket.id)] },
+        ]);
+      }
+      return null;
+    }
     if (blocked) {
       await fail(blocked);
       return null;
@@ -425,7 +467,8 @@ export function fixResult(dir: string) {
 if (import.meta.main) {
   const [cmd, a, b] = process.argv.slice(2);
   if (cmd === "prepare" && a) {
-    const inputs = await prepare(a, b).catch(async (e: unknown) => {
+    const auth = process.env.HOTFIX_AUTH === "subscription" ? "subscription" : "api";
+    const inputs = await prepare(a, b, auth).catch(async (e: unknown) => {
       // Don't leave it stuck in running; failed has a Retry button.
       await api(`/tickets/${a}`, {
         method: "PATCH",
@@ -441,6 +484,7 @@ if (import.meta.main) {
       output("ref", inputs.mode === "followup" ? inputs.branch : inputs.base);
       output("base", inputs.base);
       output("build_env", area?.build.env ?? "");
+      output("auth", auth);
     }
   } else if (cmd === "fetch" && a && b) {
     const job = await fetchInputs(a, b);
