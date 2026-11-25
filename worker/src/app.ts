@@ -434,6 +434,16 @@ async function onPlanButton(
   const t = await d.store.getTicket(id);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
+  // Plan runs share the target's limit of 3 fix jobs at once with API runs.
+  const open = await d.store.listTickets({ target: target.id, open: true });
+  if (
+    open.filter((x) => x.state === "running" || (x.state === "queued" && x.dispatched_at)).length >=
+    MAX_RUNNING
+  ) {
+    return reply(
+      `${MAX_RUNNING} fixes are already running for this site. Press again when one finishes.`,
+    );
+  }
   if (action.action_id === "followup_subscription") {
     if (t.state !== "pr_open" || !ts)
       return reply(`This ticket is ${t.state}, so there's no follow-up to run.`);
