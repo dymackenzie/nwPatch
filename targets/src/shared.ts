@@ -76,6 +76,11 @@ export type Ticket = {
   updated_at: string;
 };
 
+// Slack sends message text with &, < and > as entities. Decode once on the way in, so the model and
+// stored summaries hold plain text; slackText is the one escape on the way out.
+export const slackDecode = (s: string) =>
+  s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
 // Escapes untrusted or model-written text for Slack mrkdwn. Escaping &, < and > turns every mention
 // (<!channel>, <!subteam^..>, <@U..>) and link (<https://x|y>) into plain text. Add the bot's own links after.
 export const slackText = (s: string) =>
