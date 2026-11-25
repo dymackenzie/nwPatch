@@ -32,6 +32,15 @@ areas:
       checks: [pnpm run lint, pnpm run test]
       env: FIREBASE_DEV_WEB_CONFIG   # the NEXT_PUBLIC_FIREBASE_* dev values
     max_diff: { files: 8, lines: 200 }
+    egress:                  # for the build and the local After shots, which read Firestore
+      - firestore.googleapis.com
+      - firebase.googleapis.com
+      - firebaseinstallations.googleapis.com
+      - firebasestorage.googleapis.com
+      - nwplus-ubc-dev.firebaseio.com
+      - nwplus-ubc-dev.firebaseapp.com
+      - fonts.googleapis.com
+      - fonts.gstatic.com
     content:
       cms: "Firestore: FAQ collection, Hackathons/{name}/Sponsors, countdown"
       code_fallbacks: [src/constants/faq.ts]

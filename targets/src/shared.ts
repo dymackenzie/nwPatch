@@ -23,7 +23,8 @@ const NEXT: Record<State, State[]> = {
   needs_info: ["triaged", "routed", "queued", "claimed", "closed"],
   routed: ["queued", "claimed", "closed"],
   claimed: ["queued", "closed"],
-  queued: ["running", "claimed", "closed", "failed"],
+  // routed: the API path can't run (no key, or past budget), so it waits for a person.
+  queued: ["running", "routed", "claimed", "closed", "failed"],
   running: ["pr_open", "failed", "claimed", "closed"],
   pr_open: ["running", "merged", "claimed", "closed"],
   merged: ["live", "failed", "closed"],
@@ -72,6 +73,8 @@ export type Ticket = {
   run_id: string | null;
   dispatched_at: string | null;
   running_at: string | null;
+  // subscription: started by the plan owner's own button press, on their Claude plan.
+  auth: "api" | "subscription";
   created_at: string;
   updated_at: string;
 };

@@ -47,6 +47,10 @@ const area = z.strictObject({
   // Binary files the gate lets through (none by default), each up to binary_max_kb.
   binary_paths: z.array(z.string().min(1)).default([]),
   binary_max_kb: z.int().positive().default(200),
+  // Hosts the agent's build and screenshots need on a run on the owner's plan, where the agent's
+  // traffic is limited to an allowlist. Anthropic, the Worker, npm, GitHub and the site's own
+  // URLs are always on it.
+  egress: z.array(z.string().regex(/^[a-z0-9.-]+\.[a-z]{2,}$/)).default([]),
   content: z
     .strictObject({
       cms: z.string(),
