@@ -1,8 +1,9 @@
 import type { Target } from "@nwplus/hotfix-targets";
+import { slackText } from "@nwplus/hotfix-targets/shared";
 import type { Deps } from "./app.ts";
 import type { Ticket } from "./store.ts";
 
-const line = (t: Ticket) => `• ${t.summary} (\`${t.id}\`)`;
+const line = (t: Ticket) => `• ${slackText(t.summary)} (\`${t.id}\`)`;
 
 function bySection(tickets: Ticket[]) {
   const groups = new Map<string, Ticket[]>();
@@ -10,7 +11,9 @@ function bySection(tickets: Ticket[]) {
     const key = t.section ?? "general";
     groups.set(key, [...(groups.get(key) ?? []), t]);
   }
-  return [...groups].map(([section, ts]) => `*${section}*\n${ts.map(line).join("\n")}`).join("\n");
+  return [...groups]
+    .map(([section, ts]) => `*${slackText(section)}*\n${ts.map(line).join("\n")}`)
+    .join("\n");
 }
 
 export function digestText(target: Target, tickets: Ticket[]) {
@@ -22,13 +25,13 @@ export function digestText(target: Target, tickets: Ticket[]) {
   );
   if (!opinions.length && !art.length && !open.length) return null;
 
-  const parts = [`*${target.name} digest*`];
+  const parts = [`*${slackText(target.name)} digest*`];
   if (opinions.length)
     parts.push(`Design calls for leads (each post has Fix it anyway):\n${bySection(opinions)}`);
   if (art.length) parts.push(`Needs art from the designers:\n${bySection(art)}`);
   if (open.length) {
     parts.push(
-      `Open tickets:\n${open.map((t) => `• \`${t.id}\` ${t.state} · ${t.section ?? "?"} · ${t.summary}${t.pr_url ? ` <${t.pr_url}|PR>` : ""}`).join("\n")}`,
+      `Open tickets:\n${open.map((t) => `• \`${t.id}\` ${t.state} · ${slackText(t.section ?? "?")} · ${slackText(t.summary)}${t.pr_url ? ` <${t.pr_url}|PR>` : ""}`).join("\n")}`,
     );
   }
   return { text: parts.join("\n\n"), digested: [...opinions, ...art].map((t) => t.id) };

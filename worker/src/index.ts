@@ -1,10 +1,9 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { createApp, type Deps } from "./app.ts";
-import { daily } from "./digest.ts";
+import targets from "../gen/targets.gen.json";
+import { createApp, type Deps, tick } from "./app.ts";
 import { dispatcher } from "./github.ts";
 import { slackClient } from "./slack.ts";
 import { D1Store } from "./store.ts";
-import targets from "./targets.gen.json";
 
 // Everything Workers-specific lives in this file, so the app can move to @hono/node-server later.
 type Env = {
@@ -22,6 +21,8 @@ type Env = {
   OIDC_AUDIENCE: string;
   // Local runs only (.dev.vars), to stand in for GitHub's issuer. Never set in production.
   OIDC_JWKS_URL?: string;
+  PROXY_MODELS: string;
+  PROXY_MAX_TOKENS: string;
 };
 
 function deps(env: Env, ctx: ExecutionContext): Deps {
@@ -45,6 +46,7 @@ function deps(env: Env, ctx: ExecutionContext): Deps {
       workflow: "ticket.yml",
       jwksUrl: env.OIDC_JWKS_URL,
     },
+    proxy: { models: env.PROXY_MODELS.split(","), maxTokens: Number(env.PROXY_MAX_TOKENS) },
     defer: (p) =>
       ctx.waitUntil(
         p.catch((e: unknown) =>
@@ -59,6 +61,6 @@ export default {
     return createApp(deps(env, ctx)).fetch(req);
   },
   scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(daily(deps(env, ctx)));
+    ctx.waitUntil(tick(deps(env, ctx)));
   },
 } satisfies ExportedHandler<Env>;

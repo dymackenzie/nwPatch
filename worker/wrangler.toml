@@ -4,12 +4,17 @@ compatibility_date = "2026-11-01"
 
 [build]
 command = "pnpm --filter @nwplus/hotfix-targets json"
+# Rebuild when a target file changes; the generated JSON lives in worker/gen, outside this.
+watch_dir = "../targets"
 
 [vars]
 BOT_REPO = "nwplus/hotfix-bot"
 # Only OIDC tokens from ticket.yml on this ref get a grant.
 BOT_REF = "refs/heads/main"
 OIDC_AUDIENCE = "hotfix-bot"
+# What the fix agent may call through /anthropic: its own model and the small one Claude Code uses.
+PROXY_MODELS = "claude-opus-5-5,claude-haiku-5-5"
+PROXY_MAX_TOKENS = "32000"
 
 [[d1_databases]]
 binding = "DB"
@@ -17,10 +22,10 @@ database_name = "hotfix-bot"
 database_id = "REPLACE_AFTER_wrangler_d1_create"
 migrations_dir = "migrations"
 
-# One daily trigger: the digest and the Figma token reminder. 17:00 UTC is 9am in Vancouver.
-# If the account's 5 cron triggers are taken, drop this and run the digest from Actions (docs/runbook.md).
+# One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches and drains the queue,
+# and once a day at 17:00 UTC (9am in Vancouver) it posts the digest and the Figma token reminder.
 [triggers]
-crons = ["0 17 * * *"]
+crons = ["*/5 * * * *"]
 
 # Secrets (wrangler secret put): SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN, HOTFIX_API_SECRET,
 # GITHUB_WEBHOOK_SECRET, ANTHROPIC_API_KEY (the agent's calls go through /anthropic), and

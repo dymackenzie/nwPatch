@@ -1,11 +1,12 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import { isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
+import { canMove, isState, OPEN_STATES, slackText } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
+import { daily } from "./digest.ts";
 import type { Dispatch } from "./github.ts";
-import { grantRoutes, type OidcConfig } from "./grants.ts";
+import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import { type Store, TICKET_FIELDS, type Ticket, type TicketPatch } from "./store.ts";
-import { canMove, isState, OPEN_STATES } from "./tickets.ts";
 
 export type Deps = {
   store: Store;
@@ -20,6 +21,7 @@ export type Deps = {
     anthropic: string;
   };
   oidc: OidcConfig;
+  proxy: ProxyConfig;
   defer: (p: Promise<unknown>) => void;
   fetcher?: typeof fetch;
 };
@@ -39,6 +41,12 @@ type SlackMessage = {
   files?: SlackFile[];
 };
 
+const MAX_RUNNING = 3;
+const MAX_BRANCHES = 10;
+const FOLLOWUP_GAP_MS = 10 * 60_000;
+const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
+const NOT_MEMBER = "Sorry, the hotfix bot only takes requests from full members of this workspace.";
+
 const filesJson = (files: SlackFile[] = []) =>
   JSON.stringify(
     files.map((f) => ({
@@ -50,6 +58,8 @@ const filesJson = (files: SlackFile[] = []) =>
     })),
   );
 
+const targetOf = (d: Deps, t: Pick<Ticket, "target">) => d.targets.find((x) => x.id === t.target);
+
 // The channel's own target, or the only live one when a QA thread sits in a general channel.
 function pickTarget(d: Deps, channel: string) {
   const own = targetForChannel(d.targets, channel);
@@ -58,6 +68,8 @@ function pickTarget(d: Deps, channel: string) {
   return active.length === 1 ? active[0] : undefined;
 }
 
+const notInChannel = (e: unknown) => /not_in_channel|channel_not_found/.test(String(e));
+
 async function intake(
   d: Deps,
   channel: string,
@@ -65,6 +77,7 @@ async function intake(
   target: string,
   source: "qa_thread" | "channel" | "shortcut",
   user: string,
+  ticket: string | null = null,
 ) {
   const id = `${channel}-${m.ts}`;
   const fresh = await d.store.insertMessage({
@@ -77,9 +90,102 @@ async function intake(
     files: filesJson(m.files),
     target,
     source,
+    ticket,
   });
-  if (fresh) await d.dispatch("triage", { message_id: id });
+  // A failed dispatch leaves dispatched_at empty, and the cron sends it again.
+  if (fresh) {
+    await d.dispatch("triage", { message_id: id });
+    await d.store.markDispatched(id);
+  }
   return fresh;
+}
+
+const note = (d: Deps, t: Ticket, text: string, blocks?: unknown[]) =>
+  t.channel && t.thread_ts
+    ? d.slack.call("chat.postMessage", { channel: t.channel, thread_ts: t.thread_ts, text, blocks })
+    : Promise.resolve();
+
+async function budgetState(d: Deps, target: Target) {
+  const paused = (await d.store.getSetting(`paused:${target.id}`)) === "1";
+  const over = (await d.store.spentToday(target.id)) >= target.budgets.per_day_usd;
+  return { paused, over };
+}
+
+// Starts queued fixes, oldest first: at most 3 running and 10 open branches per target, and none
+// while paused or past today's budget unless a lead forced it. The rest wait for the next drain.
+export async function drainQueue(d: Deps, target: Target) {
+  const open = await d.store.listTickets({ target: target.id, open: true });
+  const { paused, over } = await budgetState(d, target);
+  let active = open.filter(
+    (t) => t.state === "running" || (t.state === "queued" && t.dispatched_at),
+  ).length;
+  let branches = open.filter(
+    (t) => t.branch && ["running", "pr_open", "merged"].includes(t.state),
+  ).length;
+  for (const t of open.filter((x) => x.state === "queued" && !x.dispatched_at)) {
+    if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
+    if (!t.force && (paused || over)) continue;
+    await d.dispatch("fix", { ticket_id: t.id, target: target.id });
+    await d.store.updateTicket(t.id, { dispatched_at: new Date().toISOString() });
+    active++;
+    if (!t.branch) branches++;
+  }
+}
+
+// One follow-up per ticket every 10 minutes, never while one runs, never while paused or past budget.
+// The latest reply waits as pending and goes out when allowed (the agent reads the whole thread anyway).
+async function tryFollowup(d: Deps, t: Ticket) {
+  const pending = await d.store.getSetting(`followup_pending:${t.id}`);
+  const target = targetOf(d, t);
+  if (!pending || !target || t.state !== "pr_open") return null;
+  const { paused, over } = await budgetState(d, target);
+  if (paused) return "paused";
+  if (over) return "budget";
+  const last = Number((await d.store.getSetting(`followup_at:${t.id}`)) ?? 0);
+  if (Date.now() - last < FOLLOWUP_GAP_MS) return "soon";
+  const running = (await d.store.listTickets({ target: target.id, open: true })).filter(
+    (x) => x.state === "running",
+  );
+  if (running.length >= MAX_RUNNING) return "busy";
+  await d.dispatch("followup", { ticket_id: t.id, ts: pending, target: target.id });
+  await d.store.setSetting(`followup_at:${t.id}`, String(Date.now()));
+  await d.store.deleteSetting(`followup_pending:${t.id}`);
+  return "started";
+}
+
+// Everything that should happen when a ticket changes state, wherever the change came from.
+export async function afterChange(d: Deps, before: Ticket, after: Ticket) {
+  if (before.state === after.state) return;
+  const target = targetOf(d, after);
+  if (after.state === "failed") {
+    const why = slackText(after.error ?? "the job failed");
+    await note(d, after, `This one stopped: ${why}.`, [
+      { type: "section", text: { type: "mrkdwn", text: `This one stopped: ${why}.` } },
+      {
+        type: "actions",
+        elements: [
+          {
+            type: "button",
+            text: { type: "plain_text", text: "Retry" },
+            action_id: "retry",
+            value: after.id,
+          },
+        ],
+      },
+    ]);
+  }
+  // The watcher closes the bot's PR with a comment.
+  if (after.state === "closed" && (after.pr_number || after.branch))
+    await d.dispatch("watch", { target: after.target });
+  if (target && (after.state === "queued" || before.state === "running"))
+    await drainQueue(d, target);
+  if (before.state === "running" && after.state === "pr_open") await tryFollowup(d, after);
+}
+
+async function move(d: Deps, t: Ticket, patch: TicketPatch) {
+  const after = await d.store.updateTicket(t.id, patch);
+  if (after) await afterChange(d, t, after);
+  return after;
 }
 
 type MessageEvent = SlackMessage & {
@@ -89,6 +195,45 @@ type MessageEvent = SlackMessage & {
   bot_id?: string;
   user_team?: string;
 };
+
+async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
+  const user = e.user as string;
+  const t = tickets[0] as Ticket;
+  const target = targetOf(d, t);
+  if (!target) return;
+  const lead = isLead(target, user);
+  const designer = lead || target.areas.some((a) => a.design?.frame_pack.uploaders.includes(user));
+  if (FIGMA_LINK.test(e.text ?? "")) {
+    await note(
+      d,
+      t,
+      "The bot can't open Figma links one at a time (the free plan allows only a few reads a month). Paste the frame here as a 1x PNG instead.",
+    );
+  }
+
+  const open = tickets.find((x) => x.state === "pr_open" || x.state === "running");
+  if (open) {
+    const source = await d.store.getMessage(open.message_id);
+    if (!lead && user !== source?.user && user !== open.claimed_by) return;
+    await d.store.setSetting(`followup_pending:${open.id}`, e.ts);
+    const why = await tryFollowup(d, open);
+    if (why === "paused")
+      await note(d, open, "The bot is paused, so this follow-up waits for `/hotfix resume`.");
+    if (why === "budget")
+      await note(d, open, "Today's budget is used up, so this follow-up waits until tomorrow.");
+    return;
+  }
+  // A designer's frame on a design call reruns the design check against it.
+  const routed = tickets.find(
+    (x) => x.state === "routed" && (x.kind === "design" || x.kind === "opinion"),
+  );
+  const png = e.files?.find((f) => f.mimetype === "image/png");
+  if (routed && designer && png)
+    return d.dispatch("recheck", { ticket_id: routed.id, file: png.id, target: target.id });
+  // An answer to the bot's question goes back through triage, tied to the ticket it answers.
+  const waiting = tickets.find((x) => x.state === "needs_info");
+  if (waiting) await intake(d, e.channel, e, waiting.target, "channel", user, waiting.id);
+}
 
 async function onMessage(d: Deps, e: MessageEvent, team?: string) {
   if (e.bot_id || !e.user) return;
@@ -104,19 +249,12 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
       return;
     }
     const tickets = await d.store.ticketsInThread(e.channel, thread);
-    if (!tickets.length || !(await isMember(d.slack, e.user))) return;
-    const open = tickets.find((t) => t.state === "pr_open");
-    if (open) return d.dispatch("followup", { ticket_id: open.id, ts: e.ts });
-    // An answer to the bot's question goes back through triage with the thread as context.
-    const waiting = tickets.find((t) => t.state === "needs_info");
-    if (waiting) await intake(d, e.channel, e, waiting.target, "channel", e.user);
+    if (tickets.length && (await isMember(d.slack, e.user))) await onTicketThread(d, e, tickets);
     return;
   }
-
   const target = targetForChannel(d.targets, e.channel);
-  if (target && (await isMember(d.slack, e.user))) {
+  if (target && (await isMember(d.slack, e.user)))
     await intake(d, e.channel, e, target.id, "channel", e.user);
-  }
 }
 
 type ReactionEvent = {
@@ -126,37 +264,43 @@ type ReactionEvent = {
   item: { type: string; channel: string; ts: string };
 };
 
-const note = (d: Deps, t: Ticket, text: string) =>
-  t.channel && t.thread_ts
-    ? d.slack.call("chat.postMessage", { channel: t.channel, thread_ts: t.thread_ts, text })
-    : Promise.resolve();
-
 async function onReaction(d: Deps, e: ReactionEvent) {
   if (e.item.type !== "message") return;
   const to =
     e.reaction === "raising_hand" ? "claimed" : e.reaction === "white_check_mark" ? "closed" : null;
   if (!to) return;
-  for (const t of await d.store.ticketsForItem(e.item.channel, e.item.ts)) {
-    const target = d.targets.find((x) => x.id === t.target);
-    if (!target || !isLead(target, e.user) || t.state === to || !canMove(t.state, to)) continue;
-    await d.store.updateTicket(t.id, {
-      state: to,
-      claimed_by: to === "claimed" ? e.user : t.claimed_by,
+  const found = await d.store.ticketsForItem(e.item.channel, e.item.ts);
+  // A reaction on a ticket post means that ticket. On a source message, only if it made exactly one.
+  const onPost = found.filter((t) => t.post_ts === e.item.ts);
+  const candidates = (onPost.length ? onPost : found).filter(
+    (t) => t.state !== to && canMove(t.state, to),
+  );
+  const target = candidates[0] && targetOf(d, candidates[0]);
+  if (!target || !isLead(target, e.user)) return;
+  if (candidates.length > 1) {
+    await d.slack.call("chat.postMessage", {
+      channel: e.item.channel,
+      thread_ts: e.item.ts,
+      text: `<@${e.user}> this message has ${candidates.length} tickets, so the bot didn't change any. React on the ticket post you mean in the hotfix channel instead.`,
     });
-    await note(
-      d,
-      t,
-      to === "claimed"
-        ? `<@${e.user}> has this one, so the bot won't start a job.`
-        : `Closed by <@${e.user}>.`,
-    );
+    return;
   }
+  const t = candidates[0] as Ticket;
+  await move(d, t, { state: to, claimed_by: to === "claimed" ? e.user : t.claimed_by });
+  await note(
+    d,
+    t,
+    to === "claimed"
+      ? `<@${e.user}> has this one, so the bot won't start a job.`
+      : `Closed by <@${e.user}>.`,
+  );
 }
 
 type Interaction = {
   type: string;
   callback_id?: string;
-  user: { id: string };
+  user: { id: string; team_id?: string };
+  team?: { id: string };
   channel: { id: string };
   message: SlackMessage;
   response_url?: string;
@@ -166,9 +310,28 @@ type Interaction = {
 const HABITS =
   "Reply in this thread with anything you spot. It helps to name the section, say phone, laptop or half screen, and attach a screenshot.";
 
+// Guests, Slack Connect people and bots get a polite no on every command, shortcut and button.
+async function allowed(d: Deps, p: Pick<Interaction, "user" | "team">) {
+  if (p.user.team_id && p.team?.id && p.user.team_id !== p.team.id) return false;
+  return isMember(d.slack, p.user.id);
+}
+
+async function canRead(d: Deps, channel: string, ts: string) {
+  try {
+    await d.slack.call("conversations.replies", { channel, ts, limit: 1 });
+    return true;
+  } catch (e) {
+    if (notInChannel(e)) return false;
+    throw e;
+  }
+}
+
 async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Promise<unknown>) {
+  if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   const channel = p.channel.id;
   const user = p.user.id;
+  if (!(await canRead(d, channel, p.message.ts)))
+    return reply("Add @hotfix-bot to this channel first, then try again.");
   if (p.callback_id === "track_qa_thread") {
     const target = pickTarget(d, channel);
     if (!target)
@@ -193,7 +356,6 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
       return reply(
         "I couldn't tell which site this is about. Post it in the hotfix channel instead.",
       );
-    if (!(await isMember(d.slack, user))) return;
     const fresh = await intake(
       d,
       channel,
@@ -207,10 +369,11 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
 }
 
 async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promise<unknown>) {
+  if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   const action = p.actions?.[0];
   if (!action) return;
   const t = await d.store.getTicket(action.value);
-  const target = t && d.targets.find((x) => x.id === t.target);
+  const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
   const user = p.user.id;
   if (!isLead(target, user)) return reply("Only leads can do that.");
@@ -218,15 +381,12 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   if (action.action_id === "fix_anyway" || action.action_id === "retry") {
     if (!canMove(t.state, "queued"))
       return reply(`This ticket is ${t.state}, so there's nothing to start.`);
-    await d.store.updateTicket(t.id, {
-      state: "queued",
-      force: action.action_id === "fix_anyway" ? 1 : t.force,
-    });
-    await d.dispatch("fix", { ticket_id: t.id });
-    return note(d, t, `<@${user}> started a fix. A job is on its way.`);
+    await note(d, t, `<@${user}> started a fix. A job is on its way.`);
+    await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });
+    return;
   }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {
-    await d.store.updateTicket(t.id, { state: "closed" });
+    await move(d, t, { state: "closed" });
     return note(d, t, `Closed as not a bug by <@${user}>.`);
   }
 }
@@ -242,11 +402,11 @@ async function status(d: Deps, targets: Target[]) {
       .map(([s, n]) => `${n} ${s}`)
       .join(", ");
     lines.push(
-      `*${t.name}* (${t.phase}${paused ? ", paused" : ""}): ${counts || "no open tickets"}. Spent today: $${spent.toFixed(2)} of $${t.budgets.per_day_usd}.`,
+      `*${slackText(t.name)}* (${t.phase}${paused ? ", paused" : ""}): ${counts || "no open tickets"}. Spent today: $${spent.toFixed(2)} of $${t.budgets.per_day_usd}.`,
     );
     for (const x of open.slice(-10)) {
       lines.push(
-        `• \`${x.id}\` ${x.state} · ${x.section ?? "?"} · ${x.summary}${x.pr_url ? ` <${x.pr_url}|PR>` : ""}`,
+        `• \`${x.id}\` ${x.state} · ${slackText(x.section ?? "?")} · ${slackText(x.summary)}${x.pr_url ? ` <${x.pr_url}|PR>` : ""}`,
       );
     }
   }
@@ -259,7 +419,7 @@ async function frames(d: Deps, targets: Target[]) {
     const raw = await d.store.getSetting(`frames:${t.id}`);
     if (!raw) {
       lines.push(
-        `*${t.name}*: no frame pack yet. Run \`/hotfix frames refresh\` or post 1x PNGs in the frames thread.`,
+        `*${slackText(t.name)}*: no frame pack yet. Run \`/hotfix frames refresh\` or post 1x PNGs in the frames thread.`,
       );
       continue;
     }
@@ -268,22 +428,43 @@ async function frames(d: Deps, targets: Target[]) {
       labels: Record<string, { name: string; width: number; height: number }>;
     };
     const labels = Object.entries(pack.labels)
-      .map(([label, f]) => `• \`${label}\` ${f.name} (${f.width} x ${f.height})`)
+      .map(
+        ([label, f]) => `• \`${slackText(label)}\` ${slackText(f.name)} (${f.width} x ${f.height})`,
+      )
       .join("\n");
     lines.push(
-      `*${t.name}*: last refreshed ${pack.refreshed_at.slice(0, 16).replace("T", " ")} UTC\n${labels}`,
+      `*${slackText(t.name)}*: last refreshed ${pack.refreshed_at.slice(0, 16).replace("T", " ")} UTC\n${labels}`,
     );
   }
   return lines.join("\n");
 }
 
+// Tickets parked while paused (or stopped by the budget) go back in the queue, oldest first.
+async function resume(d: Deps, target: Target) {
+  const open = await d.store.listTickets({ target: target.id, open: true });
+  for (const t of open) {
+    const parked =
+      (t.state === "triaged" && t.kind === "site-bug") ||
+      (t.state === "failed" && /paused|budget/.test(t.error ?? ""));
+    if (parked) await d.store.updateTicket(t.id, { state: "queued" });
+  }
+  await drainQueue(d, target);
+  for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
+}
+
 async function command(d: Deps, text: string, user: string, channel: string) {
+  if (!(await isMember(d.slack, user))) return NOT_MEMBER;
   const own = pickTarget(d, channel);
   const targets = own ? [own] : d.targets;
   const words = text.trim().toLowerCase().split(/\s+/);
   if (words[0] === "status") return status(d, targets);
   if (words[0] === "frames" && words[1] === "refresh") {
     if (!own) return "Run this in a target's hotfix channel.";
+    if (!isLead(own, user)) return "Only leads can refresh the frame pack.";
+    // Figma's free plan allows only a handful of renders a month.
+    if (!(await d.store.lease(`frames_refresh:${own.id}`, Date.now() + 3_600_000, Date.now()))) {
+      return "The frame pack was refreshed in the last hour. Try again later.";
+    }
     d.defer(d.dispatch("frames", { target: own.id, force: true }));
     return "Refreshing the frame pack. The bot posts in the frames thread when it's done.";
   }
@@ -292,46 +473,107 @@ async function command(d: Deps, text: string, user: string, channel: string) {
     if (!own) return "Run this in a target's hotfix channel.";
     if (!isLead(own, user)) return "Only leads can pause the bot.";
     await d.store.setSetting(`paused:${own.id}`, words[0] === "pause" ? "1" : "0");
-    return words[0] === "pause"
-      ? `Paused ${own.name}. Triage still runs; no fix jobs start until \`/hotfix resume\`.`
-      : `Resumed ${own.name}.`;
+    if (words[0] === "pause")
+      return `Paused ${own.name}. Triage still runs; no fix jobs start until \`/hotfix resume\`.`;
+    d.defer(resume(d, own));
+    return `Resumed ${own.name}. Anything parked while paused goes back in the queue.`;
   }
   return "Try `/hotfix status`, `/hotfix frames`, `/hotfix frames refresh`, `/hotfix pause` or `/hotfix resume`.";
 }
 
+type Repo = { full_name?: string };
+
 async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
-  const repo = (p.repository as { full_name?: string } | undefined)?.full_name;
+  const repo = (p.repository as Repo | undefined)?.full_name;
   const targets = d.targets.filter((t) => t.repo === repo);
   if (!targets.length) return;
+  const watch = (t: Target) => d.dispatch("watch", { target: t.id });
 
   if (event === "workflow_run") {
-    const run = p.workflow_run as { conclusion: string; head_branch: string };
-    if (p.action !== "completed" || run.conclusion !== "success") return;
+    const run = p.workflow_run as {
+      conclusion: string;
+      head_branch: string;
+      head_repository?: Repo;
+    };
+    // Only runs from the target repo itself: a fork's run can't mark anything live.
+    if (
+      p.action !== "completed" ||
+      run.conclusion !== "success" ||
+      run.head_repository?.full_name !== repo
+    )
+      return;
     for (const t of targets) {
       if (run.head_branch !== t.branches.staging && run.head_branch !== t.branches.prod) continue;
-      for (const x of await d.store.listTickets({ target: t.id, open: true })) {
-        if (x.state === "merged") await d.dispatch("watch", { ticket_id: x.id });
-      }
+      const open = await d.store.listTickets({ target: t.id, open: true });
+      if (open.some((x) => x.state === "merged")) await watch(t);
     }
     return;
   }
 
-  let number: number | undefined;
   if (event === "pull_request") {
-    const pr = p.pull_request as { number: number; head: { ref: string } };
-    if (!pr.head.ref.startsWith("hotfix/")) return;
-    number = pr.number;
-  } else if (event === "issue_comment") {
-    const issue = p.issue as { number: number; pull_request?: unknown };
-    if (!issue.pull_request) return;
-    number = issue.number;
+    const pr = p.pull_request as {
+      number: number;
+      html_url: string;
+      head: { ref: string; repo?: Repo };
+    };
+    if (!pr.head.ref.startsWith("hotfix/") || pr.head.repo?.full_name !== repo) return;
+    for (const t of targets) {
+      let ticket = await d.store.ticketByPr(t.id, pr.number);
+      // With pr_gate none a lead opens the PR, so the webhook is where the ticket learns its number.
+      const byBranch = ticket ? null : await d.store.ticketByBranch(t.id, pr.head.ref);
+      if (byBranch && !byBranch.pr_number) {
+        ticket = await d.store.updateTicket(byBranch.id, {
+          pr_number: pr.number,
+          pr_url: pr.html_url,
+          pr_opened_at: new Date().toISOString(),
+        });
+      }
+      if (ticket) await watch(t);
+    }
+    return;
   }
-  if (!number) return;
-  for (const t of targets) {
-    const ticket = await d.store.ticketByPr(t.id, number);
-    if (ticket) await d.dispatch("watch", { ticket_id: ticket.id });
+
+  if (event === "issue_comment") {
+    const issue = p.issue as { number: number; pull_request?: unknown };
+    const author = (p.comment as { user?: { login?: string } } | undefined)?.user?.login;
+    // Preview links only count from the deploy action's own comments.
+    if (!issue.pull_request || author !== "github-actions[bot]") return;
+    for (const t of targets) if (await d.store.ticketByPr(t.id, issue.number)) await watch(t);
   }
 }
+
+// Every 5 minutes: fail jobs past their time limit, resend lost dispatches, drain the queue and
+// waiting follow-ups. Once a day at 17:00 UTC (9am in Vancouver): the digest and the token reminder.
+export async function tick(d: Deps, now = new Date()) {
+  const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
+  for (const t of await d.store.staleRunning(ago(70 * 60_000))) {
+    await move(d, t, { state: "failed", error: "the job ran past its time limit" });
+  }
+  for (const m of await d.store.undispatched(ago(5 * 60_000), ago(86_400_000))) {
+    await d.dispatch("triage", { message_id: m.id });
+    await d.store.markDispatched(m.id);
+  }
+  for (const target of d.targets.filter((t) => t.phase !== "frozen")) {
+    const open = await d.store.listTickets({ target: target.id, open: true });
+    // Dispatched but never started (GitHub dropped it): send it again.
+    for (const t of open) {
+      if (t.state === "queued" && t.dispatched_at && t.dispatched_at < ago(30 * 60_000)) {
+        await d.store.updateTicket(t.id, { dispatched_at: null });
+      }
+    }
+    await drainQueue(d, target);
+    for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
+  }
+  const day = now.toISOString().slice(0, 10);
+  if (now.getUTCHours() === 17 && (await d.store.getSetting("daily_at")) !== day) {
+    await d.store.setSetting("daily_at", day);
+    await daily(d, now);
+  }
+}
+
+// What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
+const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+)$/;
+const LEASES = /^figma-render:[a-z0-9-]+$/;
 
 export function createApp(d: Deps) {
   const app = new Hono();
@@ -438,6 +680,7 @@ export function createApp(d: Deps) {
       }),
     );
   });
+  // Idempotent on ticket_key: a re-run of triage gets the ticket it made last time, created: false.
   api.post("/tickets", async (c) => {
     const b = await c.req.json<Record<string, unknown>>();
     if (
@@ -449,18 +692,19 @@ export function createApp(d: Deps) {
     }
     if (!isState(b.state) || typeof b.summary !== "string")
       return c.text("bad state or summary", 400);
-    const fields = pick(b);
-    return c.json(
-      await d.store.createTicket({
-        ...fields,
-        message_id: b.message_id,
-        target: b.target,
-        kind: b.kind,
-        state: b.state,
-        summary: b.summary,
-      }),
-      201,
-    );
+    const key = typeof b.ticket_key === "string" ? b.ticket_key : null;
+    const { ticket, created } = await d.store.createTicket({
+      ...pick(b),
+      ticket_key: key,
+      message_id: b.message_id,
+      target: b.target,
+      kind: b.kind,
+      state: b.state,
+      summary: b.summary,
+    });
+    const target = targetOf(d, ticket);
+    if (created && ticket.state === "queued" && target) d.defer(drainQueue(d, target));
+    return c.json({ ...ticket, created }, created ? 201 : 200);
   });
   api.get("/tickets/:id", async (c) => {
     const t = await d.store.getTicket(c.req.param("id"));
@@ -473,10 +717,20 @@ export function createApp(d: Deps) {
     if (b.state !== undefined && (!isState(b.state) || !canMove(t.state, b.state))) {
       return c.json({ error: `can't move ${t.state} to ${String(b.state)}`, ticket: t }, 409);
     }
-    if (typeof b.add_cost_usd === "number" && b.add_cost_usd > 0) {
-      await d.store.addCost(t.id, t.target, b.add_cost_usd);
-    }
-    return c.json(await d.store.updateTicket(t.id, pick(b)));
+    const after = await d.store.updateTicket(t.id, pick(b));
+    if (after) d.defer(afterChange(d, t, after));
+    return c.json(after);
+  });
+  api.get("/tickets/:id/result", async (c) => {
+    const r = await d.store.getResult(c.req.param("id"));
+    return r === null ? c.notFound() : c.text(r);
+  });
+  // Written by the prepare job (trusted). The fix job reads it back with its OIDC grant.
+  api.put("/tickets/:id/inputs", async (c) => {
+    const t = await d.store.getTicket(c.req.param("id"));
+    if (!t) return c.notFound();
+    await d.store.setInputs(t.id, JSON.stringify(await c.req.json()));
+    return c.body(null, 204);
   });
 
   api.get("/state/:target", async (c) => {
@@ -490,20 +744,40 @@ export function createApp(d: Deps) {
     });
   });
   api.get("/settings/:key", async (c) => {
-    const v = await d.store.getSetting(c.req.param("key"));
+    const key = c.req.param("key");
+    if (!SETTINGS.test(key)) return c.text("not readable", 403);
+    const v = await d.store.getSetting(key);
     return v === null ? c.notFound() : c.json(JSON.parse(v));
   });
   api.put("/settings/:key", async (c) => {
-    if (c.req.param("key") === "gh_token") return c.text("reserved", 403);
-    await d.store.setSetting(c.req.param("key"), JSON.stringify(await c.req.json()));
+    const key = c.req.param("key");
+    if (!SETTINGS.test(key)) return c.text("not writable", 403);
+    await d.store.setSetting(key, JSON.stringify(await c.req.json()));
     return c.body(null, 204);
   });
-
-  // Written by the prepare job (trusted). The fix job reads it back with its OIDC grant.
-  api.put("/tickets/:id/inputs", async (c) => {
-    const t = await d.store.getTicket(c.req.param("id"));
+  // frames.yml holds this while it renders, so two Figma renders never run at once.
+  api.post("/leases/:key", async (c) => {
+    const key = c.req.param("key");
+    if (!LEASES.test(key)) return c.text("no such lease", 403);
+    const { seconds } = await c.req.json<{ seconds?: number }>();
+    const until = Date.now() + Math.min(Math.max(Number(seconds) || 600, 60), 3600) * 1000;
+    return (await d.store.lease(key, until, Date.now())) ? c.body(null, 204) : c.text("held", 409);
+  });
+  api.delete("/leases/:key", async (c) => {
+    const key = c.req.param("key");
+    if (!LEASES.test(key)) return c.text("no such lease", 403);
+    await d.store.deleteSetting(key);
+    return c.body(null, 204);
+  });
+  // A design check that wants fresher frames asks here; at most one refresh run an hour.
+  api.post("/frames/refresh", async (c) => {
+    const { target } = await c.req.json<{ target?: string }>();
+    const t = d.targets.find((x) => x.id === target);
     if (!t) return c.notFound();
-    await d.store.setInputs(t.id, JSON.stringify(await c.req.json()));
+    if (await d.store.lease(`frames_dispatch:${t.id}`, Date.now() + 3_600_000, Date.now())) {
+      await d.dispatch("frames", { target: t.id, force: false });
+      return c.body(null, 202);
+    }
     return c.body(null, 204);
   });
 
