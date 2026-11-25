@@ -29,6 +29,29 @@ describe("targets registry", () => {
     expect(targetSchema.safeParse(t).success).toBe(false);
   });
 
+  it("keeps strings that end up in URLs and paths plain", () => {
+    const bad = [
+      { branches: { staging: "a..b", prod: "main" } },
+      { branches: { staging: "-x", prod: "main" } },
+      { repo: "nwplus/x;rm" },
+    ];
+    for (const over of bad)
+      expect(targetSchema.safeParse({ ...nwhacks(), ...over }).success).toBe(false);
+    const t = nwhacks();
+    const area = { ...t.areas[0], preview: { adapter: "firebase-pr-comment", site: "Dev Root" } };
+    expect(targetSchema.safeParse({ ...t, areas: [area] }).success).toBe(false);
+    const http = { ...t.areas[0], urls: { staging: "http://x.test", prod: "https://x.test" } };
+    expect(targetSchema.safeParse({ ...t, areas: [http] }).success).toBe(false);
+    const wf = { ...t.areas[0], deploy_workflow: "../x.yml" };
+    expect(targetSchema.safeParse({ ...t, areas: [wf] }).success).toBe(false);
+  });
+
+  it("defaults to no PR gate and no binaries", () => {
+    const t = targetSchema.parse(nwhacks());
+    expect(t.pr_gate).toBe("none");
+    expect(t.areas[0]?.binary_paths).toEqual([]);
+  });
+
   it("rejects duplicate ids and shared channels", () => {
     const a = { ...nwhacks(), slack: { channels: ["C0123ABCD"], leads: [] } };
     expect(() => parseTargets([a, a])).toThrow(/duplicate/);
