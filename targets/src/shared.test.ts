@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canMove, isState, OPEN_STATES, STATES, slackText } from "./shared.ts";
+import { canMove, isState, OPEN_STATES, STATES, slackDecode, slackText } from "./shared.ts";
 
 describe("ticket state machine", () => {
   it("walks the happy path for a site bug", () => {
@@ -62,6 +62,19 @@ describe("slackText", () => {
 
   it("escapes existing entities again, so they show as typed", () => {
     expect(slackText("a &lt; b &amp; c")).toBe("a &amp;lt; b &amp;amp; c");
+  });
+
+  it("decodes Slack's entities once on the way in, so a reporter's Q&A shows as typed", () => {
+    const fromSlack = "Q&amp;A on Home -&gt; FAQ";
+    expect(slackDecode(fromSlack)).toBe("Q&A on Home -> FAQ");
+    // In and out once: what the reporter typed is what Slack shows.
+    expect(slackText(slackDecode(fromSlack))).toBe(fromSlack);
+    // A reporter who typed "&lt;" literally arrives as "&amp;lt;" and stays "&lt;".
+    expect(slackDecode("&amp;lt;")).toBe("&lt;");
+  });
+
+  it("keeps model text with a literal &lt; showing as typed", () => {
+    expect(slackText("use &lt; in the copy")).toBe("use &amp;lt; in the copy");
   });
 
   it("swaps em dashes for hyphens", () => {
