@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getTarget } from "@nwplus/hotfix-targets/load";
+import { slackDecode } from "@nwplus/hotfix-targets/shared";
 import { api, slack, slackDownload, writeJson } from "./lib.ts";
 import type { Report } from "./triage.ts";
 
@@ -152,7 +153,8 @@ export async function loadMessage(
   const files: Report["files"] = [];
   for (const [i, f] of (msg.files ?? []).entries()) {
     const source = files.filter((x) => x.url).length < MAX_IMAGES ? pickSource(f) : null;
-    const name = source?.still ? `${f.name ?? "recording"} (still)` : f.name;
+    const plainName = f.name === undefined ? undefined : slackDecode(f.name);
+    const name = source?.still ? `${plainName ?? "recording"} (still)` : plainName;
     // Size for viewport inference always comes from the original, never the thumbnail.
     const size = { w: f.original_w ?? null, h: f.original_h ?? null };
     if (!source) {
@@ -192,11 +194,14 @@ export async function loadMessage(
     user: row.user,
     target: row.target,
     ticket: row.ticket ?? null,
-    text: msg.text ?? "",
+    text: slackDecode(msg.text ?? ""),
     author: who(row.user),
     is_lead: target.slack.leads.includes(row.user),
     files,
-    context: before.map((m) => ({ author: who(m.user, m.bot_id), text: m.text ?? "" })),
+    context: before.map((m) => ({
+      author: who(m.user, m.bot_id),
+      text: slackDecode(m.text ?? ""),
+    })),
   };
   writeJson(join(dir, "report.json"), loaded);
   return loaded;

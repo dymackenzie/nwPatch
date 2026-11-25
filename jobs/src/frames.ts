@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
+import { slackDecode } from "@nwplus/hotfix-targets/shared";
 import { PNG } from "pngjs";
 import { bandRows, crop, readPng, writePng } from "./frame.ts";
 import { api, readJson, slack, slackDownload, slackUpload, slug, writeJson } from "./lib.ts";
@@ -211,7 +212,7 @@ export async function slackPack(
       .filter((x) => (x.original_w as number) * (x.original_h as number) <= MAX_PIXELS)
       .map((x) => ({
         id: x.id,
-        name: x.name,
+        name: slackDecode(x.name),
         created: x.created,
         width: x.original_w as number,
         height: x.original_h as number,

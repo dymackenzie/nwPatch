@@ -12,6 +12,7 @@ import { basename, join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { baseBranch, siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
+import { slackDecode } from "@nwplus/hotfix-targets/shared";
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { readPng } from "./frame.ts";
@@ -231,7 +232,7 @@ export async function prepare(ticketId: string, followupTs?: string): Promise<In
         : target.slack.leads.includes(m.user ?? "")
           ? "lead"
           : "member";
-      if (mode === "followup") thread.push({ author, text: m.text ?? "" });
+      if (mode === "followup") thread.push({ author, text: slackDecode(m.text ?? "") });
       if (mode !== "followup" && !designers.has(m.user ?? "")) continue;
       for (const f of m.files ?? []) {
         if (m.bot_id || f.mimetype !== "image/png" || !f.url_private_download) continue;
@@ -240,7 +241,7 @@ export async function prepare(ticketId: string, followupTs?: string): Promise<In
         const isFrame =
           designers.has(m.user ?? "") && (!frameWidths.size || frameWidths.has(f.original_w ?? 0));
         if (!isFrame && mode !== "followup") continue;
-        const n = add(f.name ?? "image.png", f.url_private_download);
+        const n = add(slackDecode(f.name ?? "image.png"), f.url_private_download);
         if (isFrame)
           frame = {
             file: n,
