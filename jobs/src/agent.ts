@@ -21,7 +21,13 @@ function readGrant(base: NodeJS.ProcessEnv) {
 }
 
 // Only what a build needs. Locally this also keeps the Mac's own env out of the agent.
-export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGrant(base)) {
+// buildEnv: the variable the area's build.env names (dotenv lines or JSON of public build config).
+// In Actions the workflow passes its value as HOTFIX_BUILD_ENV, since a step can't name env keys at runtime.
+export function agentEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  grant = readGrant(base),
+  buildEnv?: string,
+) {
   const keep = [
     "PATH",
     "HOME",
@@ -44,8 +50,7 @@ export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGran
     env.ANTHROPIC_API_KEY = grant;
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   }
-  // FIREBASE_DEV_WEB_CONFIG holds dotenv lines (or JSON) of public NEXT_PUBLIC_* web config.
-  const cfg = base.FIREBASE_DEV_WEB_CONFIG;
+  const cfg = (buildEnv && base[buildEnv]) || base.HOTFIX_BUILD_ENV;
   if (cfg) {
     const pairs: [string, string][] = cfg.trim().startsWith("{")
       ? Object.entries(JSON.parse(cfg) as Record<string, string>)
@@ -53,7 +58,9 @@ export function agentEnv(base: NodeJS.ProcessEnv = process.env, grant = readGran
           const m = l.match(/^\s*([A-Z0-9_]+)\s*=\s*"?([^"]*)"?\s*$/);
           return m ? [[m[1], m[2]] as [string, string]] : [];
         });
-    for (const [k, v] of pairs) if (k.startsWith("NEXT_PUBLIC_")) env[k] = v;
+    // Build config can't reach the agent's own settings or the grant.
+    for (const [k, v] of pairs)
+      if (!/^(PATH|HOME|ANTHROPIC_|CLAUDE_|NODE_OPTIONS)/.test(k)) env[k] = v;
   }
   return env;
 }
@@ -68,6 +75,7 @@ export async function runAgent(o: {
   transcript: string;
   maxTurns?: number;
   timeoutMs?: number;
+  buildEnv?: string;
 }): Promise<AgentRun> {
   const args = [
     "-p",
@@ -79,6 +87,9 @@ export async function runAgent(o: {
     String(o.maxTurns ?? 80),
     "--max-budget-usd",
     String(o.budgetUsd),
+    // Only these tools get defined at all, so nothing else reaches the model (or the Worker's proxy).
+    "--tools",
+    "Read,Edit,Write,Glob,Grep,Bash",
     "--allowedTools",
     ...ALLOWED_TOOLS,
     "--permission-mode",
@@ -95,7 +106,7 @@ export async function runAgent(o: {
     raw = await runClaude(args, o.prompt, {
       cwd: o.cwd,
       timeoutMs: o.timeoutMs ?? 40 * 60_000,
-      env: agentEnv(),
+      env: agentEnv(process.env, undefined, o.buildEnv),
     });
   } catch (e) {
     return {
