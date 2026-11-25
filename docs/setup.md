@@ -114,3 +114,15 @@ Until it lands, `pr_gate: none` keeps a person between the agent's code and thos
 ## 11. Count the preview channels
 
 Someone with Firebase access runs `firebase hosting:channel:list --site dev-nwplus-root --project nwplus-ubc-dev`. The site allows 50 channels including live, every external-templates PR from any site branch deploys there, and each lasts 10 days. Both Firebase projects are already on Blaze.
+
+## 12. Optional: fixes on the owner's Claude plan
+
+A fallback for when the API path can't run (no key, or the day's budget is spent), or when the owner would rather spend their plan. Anthropic's terms let a subscriber run Claude Code in CI for their own work, but a tool other people trigger has to use an API key. So a run on the plan only ever starts when the owner presses the button themselves: the Worker records each press, `prepare` checks for an unused one before the run, and each press allows one run. Nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or follow-ups) can start one.
+
+Triage and the design check always use the API key (step 2), since they run on everyone's messages.
+
+1. On the owner's own machine, run `claude setup-token` and save the token in a password manager. Don't paste it anywhere else.
+2. In `nwplus/hotfix-bot`, Settings, Environments, New environment, `claude-subscription`. Under deployment branches, allow `main` only. Add the environment secret `CLAUDE_CODE_OAUTH_TOKEN` with the token. Only the `fix-subscription` job uses this environment (CI checks).
+3. Set the owner's Slack member id in two places: the repo variable `SUBSCRIPTION_OWNER`, and `SUBSCRIPTION_OWNER` under `[vars]` in `worker/wrangler.toml`, then `pnpm --filter @nwplus/hotfix-worker run deploy`. Empty turns the feature off.
+
+Ticket posts then get a "Fix with <name>'s plan" button, and only the owner can press it. A run on the plan uses the owner's own plan limits, one at a time, and the dollar caps don't apply (the turn and time limits do). Claude Code talks to Anthropic directly with the token, never through the Worker. On that VM, the agent and the target's build run as a separate user with no sudo, and its traffic is limited to the hosts in the target file's `egress` list plus Anthropic, the Worker, npm, GitHub and the site's own URLs.
