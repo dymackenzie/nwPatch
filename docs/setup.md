@@ -28,6 +28,7 @@ pnpm exec wrangler secret put SLACK_SIGNING_SECRET
 pnpm exec wrangler secret put SLACK_BOT_TOKEN
 pnpm exec wrangler secret put HOTFIX_API_SECRET   # a long random string; the same value goes in GitHub
 pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
+pnpm exec wrangler secret put ANTHROPIC_API_KEY   # the agent's calls go through the Worker with it
 pnpm exec wrangler secret put GITHUB_APP_ID
 pnpm exec wrangler secret put GITHUB_APP_PRIVATE_KEY < app-pkcs8.pem
 pnpm deploy
@@ -45,15 +46,19 @@ pnpm deploy
 
 ## 4. Anthropic key
 
-In the club's existing Anthropic org (a brand-new org can start in a lower tier), make a workspace just for the bot, a key in it, and a monthly spend limit on that workspace. The limit is the last line of defence behind the per-job and per-day budgets.
+In the club's existing Anthropic org (a brand-new org can start in a lower tier), make a workspace just for the bot, a key in it, and a monthly spend limit on that workspace.
+
+The key goes in two places: the Worker (step 2), which proxies the fix agent's calls so the key never reaches the VM the agent runs on, and the repo (step 5), for triage and the design check, which run in their own jobs with no agent. The Worker meters each fix job's spend against `per_job_usd` and stops it there. The workspace limit is the last line of defence behind that and the per-day budget.
 
 ## 5. Repo secrets and variables
 
 In `nwplus/hotfix-bot`, Settings, Secrets and variables, Actions.
 
-Secrets: `ANTHROPIC_API_KEY`, `SLACK_BOT_TOKEN`, `HOTFIX_API_SECRET`, `HOTFIX_APP_PRIVATE_KEY` (the original PEM is fine here), `FIREBASE_DEV_WEB_CONFIG` (the seven `NEXT_PUBLIC_FIREBASE_*=...` lines for the dev project, one per line), `FIGMA_TOKEN` (step 10), and `HOTFIX_PAT` only if you're on the PAT fallback.
+Secrets: `ANTHROPIC_API_KEY`, `SLACK_BOT_TOKEN`, `HOTFIX_API_SECRET`, `HOTFIX_APP_PRIVATE_KEY` (the original PEM is fine here), `FIGMA_TOKEN` (step 10), and `HOTFIX_PAT` only if you're on the PAT fallback.
 
-Variables: `WORKER_URL` (`https://<worker host>`), `HOTFIX_APP_CLIENT_ID` (from the App's page), and optionally `HOTFIX_BOT_EMAIL` (the App's `<id>+<slug>[bot]@users.noreply.github.com`, so commits show the App's avatar).
+Variables: `WORKER_URL` (`https://<worker host>`), `HOTFIX_APP_CLIENT_ID` (from the App's page), `FIREBASE_DEV_WEB_CONFIG` (the seven `NEXT_PUBLIC_FIREBASE_*=...` lines for the dev project, one per line; a variable because the values ship in the staging site's JS anyway), and optionally `HOTFIX_BOT_EMAIL` (the App's `<id>+<slug>[bot]@users.noreply.github.com`, so commits show the App's avatar).
+
+Why the fix job gets none of these: it runs the agent and the target's build, and every secret a job references is loaded into its runner when the job starts, where a step with sudo can read it. So `ticket.yml` splits the work. `prepare` (its own VM, no agent) holds the Slack, Figma and API secrets and leaves the ticket's inputs in the Worker. `fix` references no secrets at all: it trades the run's GitHub OIDC token for a grant that only works for that one ticket, for two hours, up to its budget, and gets its inputs, files, Anthropic calls and screenshot uploads through the Worker with it. `publish` (a fresh VM) applies the patch, checks it again and opens the PR. `jobs/test/workflows.test.ts` fails CI if a secret ever lands in a job that runs the agent.
 
 ## 6. Protect the prod branch
 

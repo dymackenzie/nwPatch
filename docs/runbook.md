@@ -6,7 +6,7 @@
 
 ## Rotate keys
 
-- Anthropic: make a new key in the bot's workspace, update `ANTHROPIC_API_KEY`, delete the old key.
+- Anthropic: make a new key in the bot's workspace, update `ANTHROPIC_API_KEY` in GitHub and in the Worker (`wrangler secret put ANTHROPIC_API_KEY`), delete the old key.
 - Slack: reinstall the app to rotate the bot token, then update `SLACK_BOT_TOKEN` in GitHub and the Worker (`wrangler secret put SLACK_BOT_TOKEN`). The signing secret rotates on the app's Basic Information page.
 - `HOTFIX_API_SECRET`: set the new value in the Worker first, then in GitHub. Jobs in between fail with 401 and can be retried.
 - GitHub App key: generate a new one, update `HOTFIX_APP_PRIVATE_KEY` (PEM) and the Worker's `GITHUB_APP_PRIVATE_KEY` (PKCS#8, see setup), then delete the old key on the App's page.
@@ -37,6 +37,7 @@ The Workers free plan allows 5 cron triggers per account. If they're taken, dele
 
 ## When something looks stuck
 
+- A fix job that says `exchange 409`: another run already holds that ticket, or the run already took one. Press Retry; prepare clears the old claim.
 - A ticket stuck in `running`: the job crashed. Its run is in Actions under `ticket`. Patch it back with the API (`PATCH /api/tickets/<id>` with `{"state":"failed"}`) and press Retry.
 - No preview link after 15 minutes: the shared preview site may be out of channels. Count them (setup step 7) and delete old ones.
 - The model or GitHub returns 429s: wait, then Retry. The Anthropic console shows the workspace's spend and limits.
