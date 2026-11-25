@@ -17,6 +17,11 @@ type Env = {
   GITHUB_DISPATCH_TOKEN?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
+  ANTHROPIC_API_KEY: string;
+  BOT_REF: string;
+  OIDC_AUDIENCE: string;
+  // Local runs only (.dev.vars), to stand in for GitHub's issuer. Never set in production.
+  OIDC_JWKS_URL?: string;
 };
 
 function deps(env: Env, ctx: ExecutionContext): Deps {
@@ -30,6 +35,15 @@ function deps(env: Env, ctx: ExecutionContext): Deps {
       slackSigning: env.SLACK_SIGNING_SECRET,
       api: env.HOTFIX_API_SECRET,
       githubWebhook: env.GITHUB_WEBHOOK_SECRET,
+      slackToken: env.SLACK_BOT_TOKEN,
+      anthropic: env.ANTHROPIC_API_KEY,
+    },
+    oidc: {
+      audience: env.OIDC_AUDIENCE,
+      repo: env.BOT_REPO,
+      ref: env.BOT_REF,
+      workflow: "ticket.yml",
+      jwksUrl: env.OIDC_JWKS_URL,
     },
     defer: (p) =>
       ctx.waitUntil(

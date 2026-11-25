@@ -2,6 +2,7 @@ import type { Target } from "@nwplus/hotfix-targets";
 import { isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
 import { Hono } from "hono";
 import type { Dispatch } from "./github.ts";
+import { grantRoutes, type OidcConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
 import { type Store, TICKET_FIELDS, type Ticket, type TicketPatch } from "./store.ts";
 import { canMove, isState, OPEN_STATES } from "./tickets.ts";
@@ -11,7 +12,14 @@ export type Deps = {
   slack: Slack;
   dispatch: Dispatch;
   targets: Target[];
-  secrets: { slackSigning: string; api: string; githubWebhook: string };
+  secrets: {
+    slackSigning: string;
+    api: string;
+    githubWebhook: string;
+    slackToken: string;
+    anthropic: string;
+  };
+  oidc: OidcConfig;
   defer: (p: Promise<unknown>) => void;
   fetcher?: typeof fetch;
 };
@@ -491,82 +499,18 @@ export function createApp(d: Deps) {
     return c.body(null, 204);
   });
 
-  // The fix job's agent VM never holds the Slack token, so its screenshots come through here
-  // with a token that only posts files to one ticket's thread, a dozen times, for two hours.
-  api.post("/tickets/:id/upload-token", async (c) => {
+  // Written by the prepare job (trusted). The fix job reads it back with its OIDC grant.
+  api.put("/tickets/:id/inputs", async (c) => {
     const t = await d.store.getTicket(c.req.param("id"));
     if (!t) return c.notFound();
-    const token = hex(crypto.getRandomValues(new Uint8Array(24)));
-    const grant: Grant = {
-      hash: await sha256(token),
-      expires: Date.now() + 2 * 3_600_000,
-      left: 12,
-    };
-    await d.store.setSetting(`upload:${t.id}`, JSON.stringify(grant));
-    return c.json({ token });
-  });
-
-  const granted = async (id: string, auth: string | undefined, spend: boolean) => {
-    const raw = await d.store.getSetting(`upload:${id}`);
-    const token = auth?.match(/^Upload ([0-9a-f]{48})$/)?.[1];
-    if (!raw || !token) return null;
-    const g = JSON.parse(raw) as Grant;
-    if (g.expires < Date.now() || g.left <= 0 || !safeEqual(g.hash, await sha256(token)))
-      return null;
-    if (spend) await d.store.setSetting(`upload:${id}`, JSON.stringify({ ...g, left: g.left - 1 }));
-    const t = await d.store.getTicket(id);
-    return t?.channel && t.thread_ts ? t : null;
-  };
-
-  app.post("/upload/:id/file", async (c) => {
-    const t = await granted(c.req.param("id"), c.req.header("authorization"), true);
-    if (!t) return c.text("unauthorized", 401);
-    const length = Number(c.req.header("content-length"));
-    const name = (c.req.query("name") ?? "shot.png").replace(/[^\w.-]/g, "_").slice(0, 60);
-    if (!length || length > 8_000_000 || c.req.header("content-type") !== "image/png")
-      return c.text("one PNG up to 8 MB", 400);
-    const { upload_url, file_id } = await d.slack.call<{ upload_url: string; file_id: string }>(
-      "files.getUploadURLExternal",
-      {
-        filename: name,
-        length: String(length),
-      },
-    );
-    // Streamed straight through, so the Worker spends no CPU on the bytes.
-    const res = await fetcher(upload_url, {
-      method: "POST",
-      body: c.req.raw.body,
-      headers: { "content-length": String(length) },
-    });
-    return res.ok ? c.json({ file_id }) : c.text("upload failed", 502);
-  });
-
-  app.post("/upload/:id/complete", async (c) => {
-    const t = await granted(c.req.param("id"), c.req.header("authorization"), false);
-    if (!t) return c.text("unauthorized", 401);
-    const b = await c.req.json<{ files?: { id: string; title: string }[]; comment?: string }>();
-    const files = (b.files ?? []).filter((f) => /^F[A-Z0-9]{6,}$/.test(f.id)).slice(0, 6);
-    if (!files.length) return c.text("no files", 400);
-    await d.slack.call("files.completeUploadExternal", {
-      files: files.map((f) => ({ id: f.id, title: plain(f.title).slice(0, 80) })),
-      channel_id: t.channel,
-      thread_ts: t.thread_ts,
-      initial_comment: plain(b.comment ?? "").slice(0, 300),
-    });
+    await d.store.setInputs(t.id, JSON.stringify(await c.req.json()));
     return c.body(null, 204);
   });
 
+  grantRoutes(app, d, fetcher);
   app.route("/api", api);
   return app;
 }
-
-type Grant = { hash: string; expires: number; left: number };
-const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
-const sha256 = async (s: string) =>
-  hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
-// Text from the agent's VM never pings anyone.
-export const plain = (s: string) =>
-  s.replace(/<[!@#][^>]*>/g, "").replace(/@(channel|here|everyone)\b/g, "$1");
 
 function pick(b: Record<string, unknown>): TicketPatch {
   const out: Record<string, unknown> = {};

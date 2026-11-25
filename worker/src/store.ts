@@ -43,8 +43,21 @@ export type Ticket = {
   cost_usd: number;
   error: string | null;
   digested_at: string | null;
+  also: string;
+  inputs: string | null;
+  run_id: string | null;
   created_at: string;
   updated_at: string;
+};
+
+export type Grant = {
+  hash: string;
+  ticket: string;
+  run_id: string;
+  expires: number;
+  cap: number;
+  spent: number;
+  uploads_left: number;
 };
 
 export type QaThread = { channel: string; ts: string; target: string; registered_by: string };
@@ -74,6 +87,7 @@ export const TICKET_FIELDS = [
   "preview_warned",
   "error",
   "digested_at",
+  "also",
 ] as const satisfies (keyof Ticket)[];
 
 export type TicketPatch = Partial<Pick<Ticket, (typeof TICKET_FIELDS)[number]>>;
@@ -105,6 +119,12 @@ export interface Store {
   spentToday(target: string): Promise<number>;
   getSetting(key: string): Promise<string | null>;
   setSetting(key: string, value: string): Promise<void>;
+  setInputs(ticket: string, inputs: string): Promise<void>;
+  bindRun(runId: string, ticket: string): Promise<boolean>;
+  createGrant(g: Grant): Promise<void>;
+  getGrant(hash: string): Promise<Grant | null>;
+  spendGrant(hash: string, usd: number): Promise<void>;
+  useUpload(hash: string): Promise<boolean>;
 }
 
 const now = () => new Date().toISOString();
@@ -266,5 +286,61 @@ export class D1Store implements Store {
       .prepare("insert or replace into settings (key, value) values (?, ?)")
       .bind(key, value)
       .run();
+  }
+
+  // A new prepare clears the old run's claim, so a Retry's run can take the ticket.
+  async setInputs(ticket: string, inputs: string) {
+    await this.db
+      .prepare("update tickets set inputs = ?, run_id = null, updated_at = ? where id = ?")
+      .bind(inputs, now(), ticket)
+      .run();
+  }
+
+  // First claim wins: a run gets one ticket and a ticket one run (re-run attempts keep both).
+  async bindRun(runId: string, ticket: string) {
+    await this.db
+      .prepare("insert or ignore into runs (run_id, ticket) values (?, ?)")
+      .bind(runId, ticket)
+      .run();
+    const bound = await this.db
+      .prepare("select ticket from runs where run_id = ?")
+      .bind(runId)
+      .first<{ ticket: string }>();
+    if (bound?.ticket !== ticket) return false;
+    const r = await this.db
+      .prepare("update tickets set run_id = ? where id = ? and (run_id is null or run_id = ?)")
+      .bind(runId, ticket, runId)
+      .run();
+    return r.meta.changes > 0;
+  }
+
+  async createGrant(g: Grant) {
+    await this.db
+      .prepare(
+        "insert into grants (hash, ticket, run_id, expires, cap, spent, uploads_left) values (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(g.hash, g.ticket, g.run_id, g.expires, g.cap, g.spent, g.uploads_left)
+      .run();
+  }
+
+  getGrant(hash: string) {
+    return this.db.prepare("select * from grants where hash = ?").bind(hash).first<Grant>();
+  }
+
+  async spendGrant(hash: string, usd: number) {
+    await this.db
+      .prepare("update grants set spent = spent + ? where hash = ?")
+      .bind(usd, hash)
+      .run();
+  }
+
+  async useUpload(hash: string) {
+    const r = await this.db
+      .prepare(
+        "update grants set uploads_left = uploads_left - 1 where hash = ? and uploads_left > 0",
+      )
+      .bind(hash)
+      .run();
+    return r.meta.changes > 0;
   }
 }

@@ -7,6 +7,9 @@ command = "pnpm --filter @nwplus/hotfix-targets json"
 
 [vars]
 BOT_REPO = "nwplus/hotfix-bot"
+# Only OIDC tokens from ticket.yml on this ref get a grant.
+BOT_REF = "refs/heads/main"
+OIDC_AUDIENCE = "hotfix-bot"
 
 [[d1_databases]]
 binding = "DB"
@@ -20,4 +23,5 @@ migrations_dir = "migrations"
 crons = ["0 17 * * *"]
 
 # Secrets (wrangler secret put): SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN, HOTFIX_API_SECRET,
-# GITHUB_WEBHOOK_SECRET, and GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY (or GITHUB_DISPATCH_TOKEN).
+# GITHUB_WEBHOOK_SECRET, ANTHROPIC_API_KEY (the agent's calls go through /anthropic), and
+# GITHUB_APP_ID + GITHUB_APP_PRIVATE_KEY (or GITHUB_DISPATCH_TOKEN).
