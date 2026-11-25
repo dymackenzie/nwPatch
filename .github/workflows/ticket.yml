@@ -217,10 +217,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: claude-plan-${{ needs.prepare.outputs.plan_owner }}
-    # One run at a time on each person's plan; different people's plans run side by side.
-    concurrency:
-      group: claude-plan-${{ needs.prepare.outputs.plan_owner }}
-      cancel-in-progress: false
+    # No per-plan limit: the Worker holds every target to 3 fix jobs at once, API and plan runs together.
     permissions:
       contents: read
       id-token: write
