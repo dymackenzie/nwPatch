@@ -411,7 +411,11 @@ export function grantRoutes(app: Hono, d: Deps, fetcher: typeof fetch) {
       upstream = await send();
     } catch {
       await d.store.settle(x.g.hash, reserved, 0);
-      return error(400, "couldn't reach Anthropic");
+      // Overloaded, not a bad request: Claude Code waits and retries a 529, and gives up on a 400.
+      return Response.json(
+        { type: "error", error: { type: "overloaded_error", message: "couldn't reach Anthropic" } },
+        { status: 529 },
+      );
     }
     // Anthropic doesn't bill errors, so those give the whole reservation back.
     if (!upstream.body || !upstream.ok) {
