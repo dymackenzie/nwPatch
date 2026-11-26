@@ -9,7 +9,7 @@ A new site or a new season is a new file in `targets/`, not new code. Copy `targ
 - `pr_gate`: `none` (the bot pushes `hotfix/*` and a lead opens the PR after reading the diff) or `environment` (the bot opens draft PRs, once the repo's PR workflows wait for a lead's approval as in `docs/target-repo-changes.md`). Start at `none`.
 - `runner`: `actions-public` is the only one built. A private repo needs `actions-private` or a self-hosted runner first, so its code never reaches public logs.
 - `phase`: `prelaunch` (PRs into staging), `live` (PRs into prod, then a sync PR back into staging), `frozen` (archived; the bot replies and does nothing).
-- `slack.channels`: the hotfix channel first; its top-level posts become reports and ticket posts go there. A channel can belong to one target only. QA threads are registered at runtime with the Track QA thread shortcut and can live anywhere.
+- `slack.channels`: the hotfix channel first, where tickets go. Any later ones are extra intake channels, for example a dedicated #nwhacks-qa. Everything posted in a listed channel goes to the model, replies under ordinary posts included, so list only dedicated QA or hotfix channels, never a general organisers channel. A channel can belong to one target only. A QA thread in any other channel is registered at runtime with the Track QA thread shortcut.
 - `slack.leads`: member ids who can claim, close, pause and press Fix it anyway. Include the directors.
 - `budgets`: `per_job_usd` caps one agent run, `per_day_usd` stops new jobs for the day (triage keeps running, fixes wait for Fix it anyway).
 

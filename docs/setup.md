@@ -77,6 +77,8 @@ pnpm exec wrangler secret put SLACK_BOT_TOKEN
 
 In `targets/nwhacks-2027.yaml`: the hotfix channel's id and the leads' member ids (`slack.channels`, `slack.leads`; include the directors), the content owner (`content.owner`), designers who may add frames (`frame_pack.uploaders`), and if you have a Figma token, the file key, the FINAL FOR DEV page's node id (`12-34` or `12:34`) and `token_expires`. Leave `pr_gate: none` for now (step 10).
 
+The first channel in `slack.channels` is the hotfix channel, where tickets go. Any later ones are extra intake channels, for example a dedicated #nwhacks-qa. Everything posted in a listed channel goes to the model, replies under ordinary posts included, so list only dedicated QA or hotfix channels, never a general organisers channel.
+
 Commit it, then redeploy the Worker so it has the new values (it bundles the targets when it deploys):
 
 ```sh

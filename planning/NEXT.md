@@ -18,7 +18,7 @@ Also open: every reply on an open fix still starts a full agent run (only the em
 
 1. Read and rewrite README.md in your words. ZeroGPT scores the draft at 100%, and your own PR sample scores 53.9%, so no assistant rewrite will get it under 10%.
 2. Setup, in order (now also `wrangler secret put ANTHROPIC_API_KEY` in the Worker, and FIREBASE_DEV_WEB_CONFIG as a repo variable, not a secret): docs/setup.md steps 1 to 10. The blockers for QA on Fri Nov 27 are: the repo and App (or the PAT fallback), the Worker and D1, the Slack app install, the Anthropic key, and the repo secrets.
-3. Fill in targets/nwhacks-2027.yaml: the hotfix channel id, leads (with directors), the content owner, the frame pack thread ts, the Figma file and page, and token_expires.
+3. Fill in targets/nwhacks-2027.yaml: the hotfix channel id (then any dedicated QA channel, like #nwhacks-qa, after it; never a general one), leads (with directors), the content owner, the frame pack thread ts, the Figma file and page, and token_expires.
 4. Send docs/target-repo-changes.md to the external-templates team before QA (permissions, the hotfix-preview environment, preview cleanup, branch protection). Keep pr_gate: none until it lands.
 6. New setup since round 1: two Anthropic workspaces (agent key in the Worker only), repo variables HOTFIX_APP_SLUG and FIREBASE_DEV_WEB_CONFIG, the App's Issues: read permission. docs/setup.md has the order.
 5. Commit: nothing is committed yet. The commit split I'd suggest is in the session summary.
