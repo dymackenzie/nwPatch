@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,7 +17,7 @@ vi.mock("../src/shot.ts", () => ({
 }));
 
 // One fake for the Worker API, Slack, GitHub and Anthropic. Each test fills in the routes it needs.
-type Call = { method: string; url: string; body: unknown };
+type Call = { method: string; url: string; body: unknown; headers: Headers };
 type Route = (c: Call) => Response | undefined;
 let calls: Call[] = [];
 let routes: Route[] = [];
@@ -52,7 +52,7 @@ beforeEach(() => {
         : init?.body instanceof URLSearchParams
           ? init.body.toString()
           : undefined;
-    const c = { method: init?.method ?? "GET", url, body };
+    const c = { method: init?.method ?? "GET", url, body, headers: new Headers(init?.headers) };
     calls.push(c);
     for (const r of routes) {
       const res = r(c);
@@ -567,19 +567,32 @@ describe("watch", () => {
 });
 
 describe("model seam", () => {
+  const reply = {
+    id: "msg_1",
+    type: "message",
+    role: "assistant",
+    model: "claude-haiku-5-5",
+    content: [{ type: "text", text: '{"ok":true}' }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 1000, output_tokens: 100 },
+  };
+  const FEDERATION = {
+    ANTHROPIC_FEDERATION_RULE_ID: "fdrl_test",
+    ANTHROPIC_ORGANIZATION_ID: "00000000-0000-0000-0000-000000000000",
+    ANTHROPIC_SERVICE_ACCOUNT_ID: "svac_test",
+    ANTHROPIC_WORKSPACE_ID: "wrkspc_test",
+  };
+  const stubEnv = (env: Record<string, string>) => {
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+  };
+  const simple = { system: "s", prompt: "p", schema: { type: "object" } };
+  afterEach(() => vi.unstubAllEnvs());
+
   it("sends the SDK call with the schema as structured output and images as base64", async () => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-test";
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-test");
     const img = join(mkdtempSync(join(tmpdir(), "img-")), "a.png");
     writeFileSync(img, Buffer.from([137, 80, 78, 71]));
-    on("POST", /api\.anthropic\.com\/v1\/messages/, () => ({
-      id: "msg_1",
-      type: "message",
-      role: "assistant",
-      model: "claude-haiku-5-5",
-      content: [{ type: "text", text: '{"ok":true}' }],
-      stop_reason: "end_turn",
-      usage: { input_tokens: 1000, output_tokens: 100 },
-    }));
+    on("POST", /api\.anthropic\.com\/v1\/messages/, () => reply);
     const r = await ask<{ ok: boolean }>({
       system: "sys",
       prompt: "hi",
@@ -587,7 +600,6 @@ describe("model seam", () => {
       schema: { type: "object" },
       model: "small",
     });
-    delete process.env.ANTHROPIC_API_KEY;
     const body = sent("POST", /api\.anthropic\.com/)[0]?.body as Record<string, unknown> & {
       messages: { content: { type: string; source?: { data: string } }[] }[];
     };
@@ -601,5 +613,84 @@ describe("model seam", () => {
       Buffer.from([137, 80, 78, 71]).toString("base64"),
     );
     expect(r).toEqual({ data: { ok: true }, cost: (1000 * 0.1 + 100 * 0.5) / 1e6 });
+  });
+
+  it("trades a fresh GitHub OIDC token on every call once federation is set, and never sends the key", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wif-"));
+    stubEnv({
+      ...FEDERATION,
+      GITHUB_ACTIONS: "true",
+      RUNNER_TEMP: dir,
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://oidc.test/token?api-version=2.0",
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: "request-token",
+      ANTHROPIC_IDENTITY_TOKEN_FILE: "",
+      // Still set, as it is until the owner deletes it: with federation on it must never go out.
+      ANTHROPIC_API_KEY: "sk-ant-api03-stored",
+    });
+    on("GET", /oidc\.test/, () => ({ value: `github-jwt-${sent("GET", /oidc\.test/).length}` }));
+    on("POST", /\/v1\/oauth\/token$/, (c) => ({
+      access_token: `sk-ant-oat01-${(c.body as { assertion: string }).assertion.slice(-1)}`,
+      token_type: "Bearer",
+      expires_in: 600,
+    }));
+    on("POST", /\/v1\/messages/, () => reply);
+    await ask(simple);
+    await ask(simple);
+
+    const oidc = sent("GET", /oidc\.test/);
+    expect(oidc.map((c) => c.url)).toEqual(
+      Array(2).fill(
+        "https://oidc.test/token?api-version=2.0&audience=https%3A%2F%2Fapi.anthropic.com",
+      ),
+    );
+    expect(oidc.map((c) => c.headers.get("authorization"))).toEqual(
+      Array(2).fill("Bearer request-token"),
+    );
+    expect(sent("POST", /\/v1\/oauth\/token$/).map((c) => c.body)).toEqual(
+      [1, 2].map((i) => ({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: `github-jwt-${i}`,
+        federation_rule_id: "fdrl_test",
+        organization_id: FEDERATION.ANTHROPIC_ORGANIZATION_ID,
+        service_account_id: "svac_test",
+        workspace_id: "wrkspc_test",
+      })),
+    );
+    // The second call is the refresh: a new GitHub token, a new exchange, a new bearer.
+    expect(sent("POST", /\/v1\/messages/).map((c) => c.headers.get("authorization"))).toEqual([
+      "Bearer sk-ant-oat01-1",
+      "Bearer sk-ant-oat01-2",
+    ]);
+    expect(calls.flatMap((c) => [...c.headers.values()]).join(" ")).not.toContain("api03");
+    const file = join(dir, "anthropic-identity-token");
+    expect(readFileSync(file, "utf8")).toBe("github-jwt-2");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("uses the key while any federation id is missing, with no OIDC fetch or exchange", async () => {
+    stubEnv({
+      ...FEDERATION,
+      ANTHROPIC_WORKSPACE_ID: "",
+      GITHUB_ACTIONS: "true",
+      ANTHROPIC_API_KEY: "sk-ant-api03-stored",
+    });
+    on("POST", /\/v1\/messages/, () => reply);
+    await ask(simple);
+    expect(calls.map((c) => new URL(c.url).pathname)).toEqual(["/v1/messages"]);
+    expect(calls[0]?.headers.get("authorization")).toBe("Bearer sk-ant-api03-stored");
+  });
+
+  it("names the setup a job is missing instead of failing on auth", async () => {
+    stubEnv({
+      ...FEDERATION,
+      ANTHROPIC_ORGANIZATION_ID: "",
+      ANTHROPIC_WORKSPACE_ID: "",
+      GITHUB_ACTIONS: "true",
+      ANTHROPIC_API_KEY: "",
+    });
+    await expect(ask(simple)).rejects.toThrow(
+      "set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 8), or all four federation variables (missing ANTHROPIC_ORGANIZATION_ID, ANTHROPIC_WORKSPACE_ID; step 13)",
+    );
+    expect(calls).toEqual([]);
   });
 });

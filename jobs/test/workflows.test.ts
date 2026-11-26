@@ -129,6 +129,32 @@ describe("workflow secrets", () => {
     expect(untrustedJobsWithSecrets(withAll).bad[0]?.secrets).toEqual(["(all secrets)"]);
   });
 
+  it("keeps the triage key and the federation setup in the jobs that call Anthropic directly", () => {
+    const direct = ["ticket.yml:triage", "ticket.yml:recheck"];
+    const federation =
+      /anthropic-triage|ANTHROPIC_(FEDERATION_RULE|ORGANIZATION|SERVICE_ACCOUNT|WORKSPACE)_ID|ANTHROPIC_IDENTITY_TOKEN/;
+    const where = (has: (job: Record<string, unknown>) => boolean) =>
+      workflows.flatMap(({ file, wf }) =>
+        Object.entries(wf.jobs)
+          .filter(([, job]) => has(job))
+          .map(([name]) => `${file}:${name}`),
+      );
+    // Never fix or fix-subscription: the agent gets Anthropic only through the Worker's proxy.
+    expect(where((job) => secretsIn(job).names.includes("ANTHROPIC_API_KEY"))).toEqual(direct);
+    expect(where((job) => federation.test(JSON.stringify(job)))).toEqual(direct);
+    // Workflow-level env would reach every job.
+    for (const { file, wf } of workflows) {
+      expect(secretsIn(wf.env).names, file).not.toContain("ANTHROPIC_API_KEY");
+      expect(JSON.stringify(wf.env ?? {}), file).not.toMatch(federation);
+    }
+    // Their OIDC subject names the environment, the only one the federation rule accepts.
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    for (const name of ["triage", "recheck"]) {
+      expect(ticket.jobs[name]?.environment, name).toBe("anthropic-triage");
+      expect(ticket.jobs[name]?.permissions, name).toMatchObject({ "id-token": "write" });
+    }
+  });
+
   it("uses no dependency cache anywhere secrets or untrusted code run", () => {
     const caching = (wf: Workflow) =>
       Object.entries(wf.jobs).flatMap(([name, job]) => {
