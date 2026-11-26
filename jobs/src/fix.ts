@@ -174,7 +174,20 @@ type ThreadMessage = {
 // marked failed with the reason, and the Worker posts it with a Retry button.
 // auth subscription: a run on the plan owner's Claude plan. It only goes ahead if the Worker has an
 // unused press of the owner's button for this ticket, so a hand-made dispatch can't use the token.
-export async function prepare(
+// A crash leaves a fix where Retry reaches it, and a follow-up back on its open PR.
+export async function prepare(ticketId: string, followupTs?: string, auth = "api") {
+  try {
+    return await prepareRun(ticketId, followupTs, auth);
+  } catch (e) {
+    await api(`/tickets/${ticketId}`, {
+      method: "PATCH",
+      body: { state: followupTs ? "pr_open" : "failed", error: "prepare failed" },
+    }).catch(() => null);
+    throw e;
+  }
+}
+
+async function prepareRun(
   ticketId: string,
   followupTs?: string,
   auth = "api",
@@ -201,11 +214,23 @@ export async function prepare(
         : null;
     planOwner = claimed?.owner && PLAN_OWNER_ID.test(claimed.owner) ? claimed.owner : null;
     if (!planOwner) {
+      // A refused press goes back to routed with the button, like the budget check below.
+      const pressed = mode === "fix" && ticket.auth === "subscription" && ticket.state === "queued";
+      if (pressed)
+        await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
+      const text =
+        "A run on a Claude plan was asked for without a connected lead's press, so it didn't start.";
       if (ticket.channel && ticket.thread_ts)
         await post(
           ticket.channel,
           ticket.thread_ts,
-          "A run on a Claude plan was asked for without a connected lead's press, so it didn't start.",
+          text,
+          pressed
+            ? [
+                { type: "section", text: { type: "mrkdwn", text } },
+                { type: "actions", elements: [planButton(ticket.id)] },
+              ]
+            : undefined,
         );
       return null;
     }
@@ -213,8 +238,12 @@ export async function prepare(
 
   if (mode === "fix") {
     if (ticket.state !== "queued") return null;
-    // Never a second PR for the same ticket: previews are capped at 50 channels per site.
-    if (ticket.pr_number) return null;
+    // Never a second PR for the same ticket: previews are capped at 50 channels per site. Saying so
+    // (rather than returning quietly) also ends a Retry on one that already has a PR.
+    if (ticket.pr_number) {
+      await fail(`it already has a PR, ${ticket.pr_url ?? `#${ticket.pr_number}`}`);
+      return null;
+    }
     // The press counts like Fix it anyway, and the dollar caps don't apply to someone's own plan.
     const forced = ticket.force === 1 || plan;
     const s = await api<{ paused: boolean; spent_today: number; per_day_usd: number }>(
@@ -324,7 +353,8 @@ export async function prepare(
   if (!ticket.branch) await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { branch } });
   const inputs: Inputs = {
     mode,
-    ticket: { ...ticket, branch },
+    // Without its old inputs, which would otherwise nest one run deeper (and double) every time.
+    ticket: { ...ticket, inputs: null, branch },
     base: baseBranch(target),
     branch,
     repo: target.repo,
@@ -477,14 +507,7 @@ if (import.meta.main) {
   const [cmd, a, b] = process.argv.slice(2);
   if (cmd === "prepare" && a) {
     const auth = process.env.HOTFIX_AUTH === "subscription" ? "subscription" : "api";
-    const inputs = await prepare(a, b, auth).catch(async (e: unknown) => {
-      // Don't leave it stuck in running; failed has a Retry button.
-      await api(`/tickets/${a}`, {
-        method: "PATCH",
-        body: { state: "failed", error: "prepare failed" },
-      }).catch(() => null);
-      throw e;
-    });
+    const inputs = await prepare(a, b, auth);
     output("go", inputs ? "true" : "false");
     if (inputs) {
       const area = getTarget(inputs.ticket.target).areas.find((x) => x.id === inputs.ticket.area);

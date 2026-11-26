@@ -18,6 +18,7 @@ type Pr = {
   base: { ref: string };
 };
 const PREVIEW_GRACE = 15 * 60_000;
+const DEPLOY_FAILED = "the deploy after the merge failed";
 
 // Browsers only get installed when a screenshot is actually due.
 let browsers = !process.env.CI;
@@ -167,10 +168,14 @@ export async function watch(ticketId: string, now = Date.now()) {
   const run = runs.workflow_runs[0];
   if (run?.status !== "completed") return;
   if (run.conclusion !== "success") {
-    await move(t, { state: "failed", error: "the deploy after the merge failed" });
+    // It stays merged, so a re-run of the deploy can still mark it live. Said once.
+    if (t.error !== DEPLOY_FAILED && (await move(t, { error: DEPLOY_FAILED })))
+      await say(
+        "The deploy after the merge failed. Re-run it in Actions, and the bot marks this live once it passes.",
+      );
     return;
   }
-  if (!(await move(t, { state: "live" }))) return;
+  if (!(await move(t, { state: "live", error: null }))) return;
   const live = siteUrl(target, area);
   await say(`Live on ${live}`);
   if (area.deployed_screenshots !== "never") await screenshot(live, t, "Live");

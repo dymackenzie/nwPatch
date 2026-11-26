@@ -99,10 +99,11 @@ export function imageKind(b: Buffer) {
 
 const unreadable = (e: unknown) => /not_in_channel|channel_not_found|missing_scope/.test(String(e));
 
+// untriaged: null for a message an earlier triage run already finished.
 export async function loadMessage(
   messageId: string,
   dir: string,
-  opts: { wait?: boolean; download?: boolean } = {},
+  opts: { wait?: boolean; download?: boolean; untriaged?: boolean } = {},
 ): Promise<Loaded | null> {
   const row = await api<{
     channel: string;
@@ -111,8 +112,9 @@ export async function loadMessage(
     user: string;
     target: string;
     ticket: string | null;
+    triaged_at: string | null;
   } | null>(`/messages/${encodeURIComponent(messageId)}`);
-  if (!row) return null;
+  if (!row || (opts.untriaged && row.triaged_at)) return null;
   if (opts.wait !== false) await settle(row.ts);
   const target = getTarget(row.target);
 
@@ -207,22 +209,31 @@ export async function loadMessage(
   return loaded;
 }
 
+// The triage job's first step. A resent message that an earlier run finished stops here, and one
+// that's gone or unreadable is marked triaged, so the cron doesn't send it again for nothing.
+export async function load(messageId: string, dir: string) {
+  const r = await loadMessage(messageId, dir, { untriaged: true });
+  if (!r) {
+    await api(`/messages/${encodeURIComponent(messageId)}/triaged`, { method: "POST" });
+    return null;
+  }
+  const open = await api<
+    { id: string; kind: string; state: string; section: string | null; summary: string }[]
+  >(`/tickets?target=${r.target}&open=1`);
+  writeJson(
+    join(dir, "open.json"),
+    open.map(({ id, kind, state, section, summary }) => ({ id, kind, state, section, summary })),
+  );
+  return r;
+}
+
 if (import.meta.main) {
   const [messageId, dir] = process.argv.slice(2);
   if (!messageId || !dir) throw new Error("usage: load.ts <message_id> <dir>");
-  const r = await loadMessage(messageId, dir);
-  if (r) {
-    const open = await api<
-      { id: string; kind: string; state: string; section: string | null; summary: string }[]
-    >(`/tickets?target=${r.target}&open=1`);
-    writeJson(
-      join(dir, "open.json"),
-      open.map(({ id, kind, state, section, summary }) => ({ id, kind, state, section, summary })),
-    );
-  }
+  const r = await load(messageId, dir);
   console.log(
     r
       ? `loaded ${r.files.length} attachments, ${r.context.length} messages of context`
-      : "message is gone, or the bot can't read its channel",
+      : "message is gone, already triaged, or the bot can't read its channel",
   );
 }

@@ -99,6 +99,10 @@ function statusText(open: OpenTicket[]) {
   return `Right now: ${n(["pr_open"])} with a fix ready for review, ${n(["merged"])} merged and waiting on the deploy, ${n(["queued", "running", "triaged"])} being worked on, ${n(["routed", "needs_info", "claimed", "failed"])} with a person. Fixes go up once they're reviewed and merged.`;
 }
 
+// The later reports folded into a ticket. An entry also marks its message as counted.
+const alsoOf = (t: Ticket) =>
+  JSON.parse(t.also || "[]") as { message_id: string; files: { name: string; url: string }[] }[];
+
 // The Slack files behind an item's image indexes.
 export function imageRefs(r: Pick<Loaded, "files">, indexes: number[]) {
   const seen = r.files.filter((f) => f.path);
@@ -122,6 +126,7 @@ export async function report(dir: string) {
         thread,
         `${slackText(target.name)} is archived for the season, so the bot isn't taking fixes for it.`,
       );
+    await api(`/messages/${encodeURIComponent(r.message_id)}/triaged`, { method: "POST" });
     return;
   }
 
@@ -160,9 +165,11 @@ export async function report(dir: string) {
       message_ts: r.ts,
     })
   ).permalink;
-  // An answer to the bot's question is about the ticket that asked it.
-  let answering = r.ticket ? await api<Ticket>(`/tickets/${r.ticket}`) : null;
-  if (answering?.state !== "needs_info") answering = null;
+  // An answer to the bot's question is about the ticket that asked it. If that ticket has left
+  // needs_info, it already took this answer (a resend after a half-finished run) or moved on.
+  const asked = r.ticket ? await api<Ticket>(`/tickets/${r.ticket}`) : null;
+  let answering = asked?.state === "needs_info" ? asked : null;
+  let answered = !!asked && !answering;
   let created = 0;
 
   for (const [index, it] of t.items.entries()) {
@@ -173,14 +180,11 @@ export async function report(dir: string) {
     const dupe = it.duplicate_of ? await api<Ticket>(`/tickets/${it.duplicate_of}`) : null;
     const images = imageRefs(r, it.images);
     if (it.kind === "duplicate" && dupe && dupe.state !== "needs_info") {
-      // Same problem again: its screenshots join the first ticket instead of opening another.
-      if (images.length) {
-        const also = [
-          ...JSON.parse(dupe.also || "[]"),
-          { message_id: r.message_id, files: images },
-        ];
-        await api(`/tickets/${dupe.id}`, { method: "PATCH", body: { also: JSON.stringify(also) } });
-      }
+      // Same problem again: its screenshots join the first ticket instead of opening another, and a
+      // resend finds its message already counted there.
+      if (alsoOf(dupe).some((a) => a.message_id === r.message_id)) continue;
+      const also = [...alsoOf(dupe), { message_id: r.message_id, files: images }];
+      await api(`/tickets/${dupe.id}`, { method: "PATCH", body: { also: JSON.stringify(also) } });
       if (dupe.channel && dupe.thread_ts) {
         const shots = images.length
           ? ` with ${images.length === 1 ? "a screenshot" : `${images.length} screenshots`}`
@@ -215,11 +219,23 @@ export async function report(dir: string) {
       start.note,
     ].filter((x): x is string => !!x);
 
+    if (answered) {
+      answered = false;
+      continue;
+    }
     // The first item of an answer updates the ticket that asked (or the one triage matched it to).
     const update = answering ?? (dupe?.state === "needs_info" ? dupe : null);
     if (update) {
       answering = null;
-      const body = { ...fields, ...(start.state === update.state ? {} : { state: start.state }) };
+      const counted =
+        update === dupe
+          ? { also: JSON.stringify([...alsoOf(dupe), { message_id: r.message_id, files: [] }]) }
+          : {};
+      const body = {
+        ...fields,
+        ...counted,
+        ...(start.state === update.state ? {} : { state: start.state }),
+      };
       const ticket = await api<Ticket>(`/tickets/${update.id}`, { method: "PATCH", body });
       if (update.channel && update.thread_ts)
         await post(
