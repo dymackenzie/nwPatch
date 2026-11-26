@@ -67,10 +67,20 @@ export const SECTION_SELECTORS = (s: string) => [
   ...(s === "footer" ? ["footer"] : []),
 ];
 
+// Only what a browser needs to start, so the job's secrets never reach the processes that render
+// the page.
+export const browserEnv = (env: NodeJS.ProcessEnv = process.env) =>
+  Object.fromEntries(
+    ["PATH", "HOME", "TMPDIR", "LANG"].flatMap((k) => (env[k] ? [[k, env[k] as string]] : [])),
+  );
+
 async function open(o: ShotOptions): Promise<{ browser: Browser; page: Page }> {
   const engine = o.browser === "webkit" ? webkit : chromium;
   // The page is untrusted (a PR preview runs agent-written code), so Chromium keeps its sandbox.
-  const browser = await engine.launch(o.browser === "webkit" ? {} : { chromiumSandbox: true });
+  const browser = await engine.launch({
+    ...(o.browser === "webkit" ? {} : { chromiumSandbox: true }),
+    env: browserEnv(),
+  });
   // iPhone reports get WebKit with the iPhone profile (touch, DPR, UA) at the report's size.
   const phone = o.browser === "webkit" && o.viewport.width < 600 ? devices["iPhone 15"] : undefined;
   const context = await browser.newContext({
