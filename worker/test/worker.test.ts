@@ -525,7 +525,7 @@ describe("controls", () => {
     await app.fetch(await slackRequest("/slack/interactions", shortcut(LEAD, OUTSIDE)));
     await app.fetch(await slackRequest("/slack/interactions", shortcut(LEAD)));
     await settle();
-    expect(replies).toContain("Add @hotfix-bot to this channel first, then try again.");
+    expect(replies).toContain("Add @nwpatch to this channel first, then try again.");
     expect((await s.getQaThread(QA, "400.000"))?.target).toBe(T);
     expect(await s.getQaThread(OUTSIDE, "400.000")).toBeNull();
   });

@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 jobs:
-  # Hotfix bot PRs wait here for a lead's approval before their code runs with the deploy key.
+  # nwPatch (hotfix bot) PRs wait here for a lead's approval before their code runs with the deploy key.
   # Everyone else's PRs skip this and run as before.
   approve:
     if: startsWith(github.head_ref, 'hotfix/')

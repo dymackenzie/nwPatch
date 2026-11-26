@@ -1,21 +1,21 @@
-# The hotfix bot's Slack app. Create it at api.slack.com/apps -> "From an app manifest", swap
+# nwPatch, the hotfix bot's Slack app. Create it at api.slack.com/apps -> "From an app manifest", swap
 # WORKER_HOST for the Worker's host, then ask a workspace admin to install it (docs/setup.md).
 # Keep it an internal app: apps distributed outside the Marketplace get 1 conversations.replies
 # call a minute and 15 messages, which can't read a QA thread.
 display_information:
-  name: Hotfix bot
-  description: Turns QA replies into draft PRs with before and after screenshots.
+  name: nwPatch
+  description: nw's very own bug patcher
   background_color: "#1f2a24"
 features:
   bot_user:
-    display_name: hotfix-bot
+    display_name: nwpatch
     always_online: true
   shortcuts:
     - name: Track QA thread
       type: message
       callback_id: track_qa_thread
       description: Watch this thread's replies for site bugs
-    - name: Send to hotfix bot
+    - name: Send to nwPatch
       type: message
       callback_id: send_to_hotfix_bot
       description: Triage this message as a report

@@ -55,7 +55,7 @@ export function prBody(
   g: Pick<GateResult, "files" | "lines">,
 ) {
   const description = `\`\`\`text\n${prText(summary)}\n\`\`\`\n\nFrom QA ticket \`${ticket.id}\`. Before and after screenshots are in the ticket's Slack thread.`;
-  const other = `Opened as a draft by the hotfix bot. Gate: ${g.files} files, ${g.lines} lines. Lint and tests ran in the bot's sandbox; see this PR's CI.`;
+  const other = `Opened as a draft by nwPatch. Gate: ${g.files} files, ${g.lines} lines. Lint and tests ran in the bot's sandbox; see this PR's CI.`;
   if (!template) return `## Description\n${description}\n\n## Other considerations\n${other}\n`;
   return template
     .split("\n")

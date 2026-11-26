@@ -83,7 +83,7 @@ async function syncPr(target: Target) {
       title: `chore: sync ${prod} into ${staging}`,
       head: prod,
       base: staging,
-      body: "Hotfixes merged into prod, brought back into staging. Opened by the hotfix bot.",
+      body: "Hotfixes merged into prod, brought back into staging. Opened by nwPatch.",
     },
   }).catch(() => null); // nothing to sync is a 422; fine
 }

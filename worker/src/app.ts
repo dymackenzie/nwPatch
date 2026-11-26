@@ -50,7 +50,7 @@ const MAX_BRANCHES = 10;
 const FOLLOWUP_GAP_MS = 10 * 60_000;
 const HOLD_MS = 10 * 60_000;
 const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
-const NOT_MEMBER = "Sorry, the hotfix bot only takes requests from full members of this workspace.";
+const NOT_MEMBER = "Sorry, nwPatch only takes requests from full members of this workspace.";
 
 const filesJson = (files: SlackFile[] = []) =>
   JSON.stringify(
@@ -384,7 +384,7 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
   const channel = p.channel.id;
   const user = p.user.id;
   if (!(await canRead(d, channel, p.message.ts)))
-    return reply("Add @hotfix-bot to this channel first, then try again.");
+    return reply("Add @nwpatch to this channel first, then try again.");
   if (p.callback_id === "track_qa_thread") {
     const target = pickTarget(d, channel);
     if (!target)
@@ -397,7 +397,7 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
     await d.slack.call("chat.postMessage", {
       channel,
       thread_ts: ts,
-      text: `The hotfix bot is watching this thread for ${target.name}. ${HABITS}`,
+      text: `nwPatch is watching this thread for ${target.name}. ${HABITS}`,
     });
     return reply(`Tracking this thread for ${target.name}.`);
   }
@@ -417,7 +417,7 @@ async function onShortcut(d: Deps, p: Interaction, reply: (text: string) => Prom
       "shortcut",
       p.message.user ?? user,
     );
-    return reply(fresh ? "Sent to the hotfix bot." : "The bot already has this message.");
+    return reply(fresh ? "Sent to nwPatch." : "nwPatch already has this message.");
   }
 }
 

@@ -71,7 +71,7 @@ pnpm exec wrangler secret put SLACK_SIGNING_SECRET
 pnpm exec wrangler secret put SLACK_BOT_TOKEN
 ```
 
-5. Invite the bot to the hotfix channel and to every channel a QA thread will live in (`/invite @hotfix-bot`). The shortcuts tell people to do this if they forget.
+5. Invite the bot to the hotfix channel and to every channel a QA thread will live in (`/invite @nwpatch`). The shortcuts tell people to do this if they forget.
 
 ## 7. Fill in the target file
 
