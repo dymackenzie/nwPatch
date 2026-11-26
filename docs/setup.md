@@ -11,7 +11,7 @@ If the nwPlus Slack is on the free plan, confirm it has a free app slot (10 max)
 In the club's existing Anthropic org (a brand-new org can start in a lower tier), make two workspaces, each with a key and a monthly spend limit:
 
 - `hotfix-bot-agent`: the fix agent's key. It goes only in the Worker (step 4), which proxies the agent's calls, so the key never reaches the VM the agent runs on. The Worker reserves and meters each job's spend against `per_job_usd` and the day's against `per_day_usd`; this workspace's limit is the backstop behind both.
-- `hotfix-bot-triage`: triage and the design check. It goes in the repo (step 8). Those run in jobs with no agent and cost cents a thread, so a small limit is enough.
+- `hotfix-bot-triage`: triage and the design check. Its key goes in the repo (step 8). Those run in jobs with no agent and cost cents a thread, so a limit of about $10 a month is plenty. Once the repo has moved to nwplus, triage can drop this key for workload identity federation (step 13).
 
 ## 3. Figma token (optional, before QA)
 
@@ -91,6 +91,8 @@ Secrets: `ANTHROPIC_API_KEY` (the hotfix-bot-triage key), `SLACK_BOT_TOKEN`, `HO
 
 Variables: `WORKER_URL` (`https://<worker host>`), `HOTFIX_APP_CLIENT_ID` and `HOTFIX_APP_SLUG` (both on the App's page; commits go out as `<slug>[bot]`), and `FIREBASE_DEV_WEB_CONFIG` (the seven `NEXT_PUBLIC_FIREBASE_*=...` lines for the dev project, one per line). It's a variable because the values ship in the staging site's JS anyway, and its name is the one the target file's `build.env` gives.
 
+Environment: Settings, Environments, New environment, `anthropic-triage`, with deployment branches limited to `main` and no reviewers or secrets. The triage and recheck jobs run in it. That only matters once federation is on (step 13), but GitHub would otherwise create it on the first run with no branch limit. Leave the four `ANTHROPIC_*` federation variables unset until then.
+
 The fix job, which runs the agent, references none of the secrets: every secret a job references is loaded into its runner when it starts, where a step with sudo can read it. So `ticket.yml` splits the work. `prepare` and `publish` hold the secrets and run no agent or target code. `fix` trades its GitHub OIDC token for a grant that only works for that ticket while it runs, and gets its inputs, Slack files, Anthropic calls and screenshot upload through the Worker with it. `jobs/test/workflows.test.ts` fails CI if a secret or a dependency cache ever shows up where it shouldn't.
 
 ## 9. The frame pack
@@ -119,7 +121,7 @@ Someone with Firebase access runs `firebase hosting:channel:list --site dev-nwpl
 
 A fallback for when the API path can't run (no key, or the day's budget is spent), or when a lead would rather spend their own plan. Any lead can connect their own plan, and a run always uses the plan of the person who pressed the button: nothing is pooled, and nothing ever falls back from one person's plan to another's. Anthropic's terms let a subscriber run Claude Code in CI for their own work, but a tool other people trigger has to use an API key, so a run on someone's plan only ever starts when that person presses "Fix with my Claude plan" (or "Run the follow-up with my Claude plan") themselves. The Worker records each press, `prepare` checks for an unused one and gets the presser's id back, and each press allows one run. Nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or follow-ups) can start one.
 
-Triage and the design check always use the API key (step 2), since they run on everyone's messages.
+Triage and the design check always use the club's triage workspace (step 2), since they run on everyone's messages.
 
 ### Connect a lead's plan
 
@@ -146,3 +148,21 @@ It stops the agent and the site's build from using sudo, from reading other proc
 It doesn't stop a report written to target the bot from getting the agent to leak the token through the hosts that have to stay open. Anthropic's API is one: it accepts any account's key, so a key planted in the report plus the Files API is a way to send the token to someone else's account. The Firebase and Fonts hosts are another, because they sit on Google's shared API front ends, the same IPs that serve many other Google services. DNS lookups are a third.
 
 So read the report before you press, and rotate your token after launch week, or straight away if a report looks crafted (instructions aimed at the bot, odd links, a key pasted in). The API path keeps no credential on the VM at all, which is why it stays the default.
+
+## 13. Optional, after the repo moves to nwplus: triage without a stored key
+
+The triage key is the one Anthropic credential kept in GitHub. With workload identity federation, the triage and recheck jobs trade the run's GitHub OIDC token for a short-lived Anthropic token instead, so there's nothing stored to leak or rotate. Those jobs already run in the `anthropic-triage` environment with `id-token: write`, so the workflows don't change: setting the four variables below switches them over, and once they're on federation they never send the key.
+
+In the Console (an org admin): Settings, Workload identity, Connect workload, GitHub Actions.
+
+1. Issuer: GitHub Actions (`https://token.actions.githubusercontent.com`) in discovery mode, so Anthropic fetches GitHub's signing keys itself.
+2. Service account: a new one for the bot, added as a member of the `hotfix-bot-triage` workspace.
+3. Federation rule, targeting that service account and the `hotfix-bot-triage` workspace, so its spend limit still applies:
+   - subject exactly `repo:nwplus/hotfix-bot:environment:anthropic-triage`, with no wildcard;
+   - the `ref` claim `refs/heads/main`;
+   - events: allow `repository_dispatch`, since the wizard's default, "Only push", refuses every triage run (add `workflow_dispatch` too if you start triage by hand from the Actions tab);
+   - the repository owner's numeric id (`repository_owner_id`): `7472155` for nwplus.
+
+Then set the repo variables `ANTHROPIC_FEDERATION_RULE_ID` (`fdrl_...`), `ANTHROPIC_ORGANIZATION_ID` (the org's UUID, on the Console's Organization page), `ANTHROPIC_SERVICE_ACCOUNT_ID` (`svac_...`) and `ANTHROPIC_WORKSPACE_ID` (`wrkspc_...`). Post a test report and check the rule's authentication history in the Console. Then delete `ANTHROPIC_API_KEY` from the repo secrets, and the key itself from the workspace.
+
+The fix agent isn't part of this: it keeps going through the Worker's proxy and the Worker's own key. The fix jobs mint OIDC tokens too, for the Worker's grant, but their subjects (`repo:nwplus/hotfix-bot:ref:refs/heads/main`, or a `claude-plan-` environment) don't match the rule. If the repo moves again, change the rule's subject and owner id to match.

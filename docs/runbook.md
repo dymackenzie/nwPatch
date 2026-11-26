@@ -6,7 +6,7 @@
 
 ## Rotate keys
 
-- Anthropic: the agent's key lives only in the Worker (`wrangler secret put ANTHROPIC_API_KEY`), triage's only in GitHub (`ANTHROPIC_API_KEY`). Make the new key in the same workspace, swap it, delete the old one.
+- Anthropic: the agent's key lives only in the Worker (`wrangler secret put ANTHROPIC_API_KEY`), triage's only in GitHub (`ANTHROPIC_API_KEY`). Make the new key in the same workspace, swap it, delete the old one. Once triage is on federation (setup step 13) it has no key; to cut it off, archive its federation rule in the Console.
 - Slack: reinstall the app to rotate the bot token, then update `SLACK_BOT_TOKEN` in GitHub and the Worker (`wrangler secret put SLACK_BOT_TOKEN`). The signing secret rotates on the app's Basic Information page.
 - `HOTFIX_API_SECRET`: set the new value in the Worker first, then in GitHub. Jobs in between fail with 401 and can be retried.
 - GitHub App key: generate a new one, update `HOTFIX_APP_PRIVATE_KEY` (PEM) and the Worker's `GITHUB_APP_PRIVATE_KEY` (PKCS#8, see setup), then delete the old key on the App's page.

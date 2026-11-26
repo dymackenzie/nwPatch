@@ -24,6 +24,7 @@ Should fix: fix-mode force-push can drop a person's commits; every reply on an o
 5. Commit: nothing is committed yet. The commit split I'd suggest is in the session summary.
 
 7. Optional, leads' Claude plans: for each lead who wants one, a `claude-plan-<slack id>` environment (main only), their id in PLAN_OWNERS in wrangler.toml, and their own token set by them (docs/setup.md step 12). Rotate after launch week.
+8. Create the `anthropic-triage` environment in the bot repo (setup step 8: main only, no reviewers). Triage keeps its key for QA. After the move to nwplus, optionally switch triage to federation (step 13), then delete the key.
 
 ## Me (next session)
 
