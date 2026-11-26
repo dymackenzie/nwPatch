@@ -15,6 +15,7 @@ export type Message = {
   ticket: string | null;
   triaged_at: string | null;
   dispatched_at: string | null;
+  resent: number;
   created_at: string;
 };
 
@@ -67,7 +68,7 @@ export type NewTicket = Pick<Ticket, "message_id" | "target" | "kind" | "state" 
   TicketPatch & { ticket_key?: string | null };
 
 export type TicketQuery = { target?: string; open?: boolean; message_id?: string };
-export type NewMessage = Omit<Message, "triaged_at" | "dispatched_at" | "created_at">;
+export type NewMessage = Omit<Message, "triaged_at" | "dispatched_at" | "resent" | "created_at">;
 
 // The one storage seam: D1 now, Postgres later when this moves onto the platform box.
 export interface Store {
@@ -75,7 +76,10 @@ export interface Store {
   getMessage(id: string): Promise<Message | null>;
   markTriaged(id: string): Promise<void>;
   markDispatched(id: string): Promise<void>;
-  undispatched(olderThan: string, newerThan: string): Promise<Message[]>;
+  undispatched(olderThan: string, newerThan: string, holdSince: string): Promise<Message[]>;
+  held(id: string, holdSince: string): Promise<boolean>;
+  untriaged(sentBefore: string, newerThan: string): Promise<Message[]>;
+  markResent(id: string): Promise<void>;
   addQaThread(t: QaThread): Promise<void>;
   getQaThread(channel: string, ts: string): Promise<QaThread | null>;
   createTicket(t: NewTicket): Promise<{ ticket: Ticket; created: boolean }>;
@@ -115,7 +119,24 @@ export interface Store {
 }
 
 const now = () => new Date().toISOString();
-const today = () => now().slice(0, 10);
+// shortcut: one time zone for every target (nwPlus runs in Vancouver); add one to the target file
+// when a site isn't.
+const DAY = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/Vancouver",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+// The budget's day, which ends at midnight in Vancouver like the messages say.
+export const today = (at = new Date()) => {
+  const p = Object.fromEntries(DAY.formatToParts(at).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+};
+
+// An earlier message from the same person in the same thread that triage hasn't finished. This one
+// waits for it (up to the hold), so its triage sees the ticket that one made.
+const HELD =
+  "exists (select 1 from messages e where e.channel = m.channel and e.thread_ts is m.thread_ts and e.user = m.user and e.ts < m.ts and e.triaged_at is null and e.created_at > ?)";
 
 function newId() {
   const bytes = crypto.getRandomValues(new Uint8Array(6));
@@ -169,15 +190,42 @@ export class D1Store implements Store {
       .run();
   }
 
-  async undispatched(olderThan: string, newerThan: string) {
+  async undispatched(olderThan: string, newerThan: string, holdSince: string) {
     return (
       await this.db
         .prepare(
-          "select * from messages where dispatched_at is null and created_at < ? and created_at > ? limit 50",
+          `select * from messages m where dispatched_at is null and created_at < ? and created_at > ? and not ${HELD} limit 50`,
         )
-        .bind(olderThan, newerThan)
+        .bind(olderThan, newerThan, holdSince)
         .all<Message>()
     ).results;
+  }
+
+  async held(id: string, holdSince: string) {
+    const r = await this.db
+      .prepare(`select ${HELD} as held from messages m where m.id = ?`)
+      .bind(holdSince, id)
+      .first<{ held: number }>();
+    return !!r?.held;
+  }
+
+  // Sent, but triage never finished (the job failed). The cron sends these again, 3 times at most.
+  async untriaged(sentBefore: string, newerThan: string) {
+    return (
+      await this.db
+        .prepare(
+          "select * from messages where triaged_at is null and dispatched_at < ? and created_at > ? and resent < 3 limit 50",
+        )
+        .bind(sentBefore, newerThan)
+        .all<Message>()
+    ).results;
+  }
+
+  async markResent(id: string) {
+    await this.db
+      .prepare("update messages set dispatched_at = ?, resent = resent + 1 where id = ?")
+      .bind(now(), id)
+      .run();
   }
 
   async addQaThread(t: QaThread) {

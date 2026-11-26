@@ -48,6 +48,7 @@ type SlackMessage = {
 const MAX_RUNNING = 3;
 const MAX_BRANCHES = 10;
 const FOLLOWUP_GAP_MS = 10 * 60_000;
+const HOLD_MS = 10 * 60_000;
 const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
 const NOT_MEMBER = "Sorry, the hotfix bot only takes requests from full members of this workspace.";
 
@@ -96,8 +97,11 @@ async function intake(
     source,
     ticket,
   });
-  // A failed dispatch leaves dispatched_at empty, and the cron sends it again.
-  if (fresh) {
+  // A failed dispatch leaves dispatched_at empty, and the cron sends it again. So does a hold: a
+  // screenshot right after its text waits for that triage, so it joins the ticket instead of
+  // making another. Other people's replies never wait.
+  const holdSince = new Date(Date.now() - HOLD_MS).toISOString();
+  if (fresh && !(await d.store.held(id, holdSince))) {
     await d.dispatch("triage", { message_id: id });
     await d.store.markDispatched(id);
   }
@@ -487,6 +491,13 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });
     return;
   }
+  // A follow-up that went to a side branch (pr_gate none) reaches the PR only through this press.
+  if (action.action_id === "push_followup") {
+    if (!(await d.store.getSetting(`push:${t.id}`)))
+      return reply("There's no follow-up waiting to be pushed.");
+    await d.dispatch("push_followup", { ticket_id: t.id, target: target.id });
+    return note(d, t, `<@${user}> is pushing the follow-up to the PR.`);
+  }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {
     await move(d, t, { state: "closed" });
     return note(d, t, `Closed as not a bug by <@${user}>.`);
@@ -651,9 +662,15 @@ export async function tick(d: Deps, now = new Date()) {
   for (const t of await d.store.staleRunning(ago(70 * 60_000))) {
     await move(d, t, { state: "failed", error: "the job ran past its time limit" });
   }
-  for (const m of await d.store.undispatched(ago(5 * 60_000), ago(86_400_000))) {
+  for (const m of await d.store.undispatched(ago(5 * 60_000), ago(86_400_000), ago(HOLD_MS))) {
     await d.dispatch("triage", { message_id: m.id });
     await d.store.markDispatched(m.id);
+  }
+  // Sent but never triaged (its job failed): again 20 minutes later, 3 times at most, while it's
+  // under 2 hours old. A run that finds its message already triaged stops at once.
+  for (const m of await d.store.untriaged(ago(20 * 60_000), ago(2 * 3_600_000))) {
+    await d.dispatch("triage", { message_id: m.id });
+    await d.store.markResent(m.id);
   }
   for (const target of d.targets.filter((t) => t.phase !== "frozen")) {
     const open = await d.store.listTickets({ target: target.id, open: true });
@@ -674,7 +691,7 @@ export async function tick(d: Deps, now = new Date()) {
 }
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
-const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+)$/;
+const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|push:[a-z0-9]{6})$/;
 const LEASES = /^figma-render:[a-z0-9-]+$/;
 
 export function createApp(d: Deps) {
@@ -873,6 +890,12 @@ export function createApp(d: Deps) {
     const key = c.req.param("key");
     if (!SETTINGS.test(key)) return c.text("not writable", 403);
     await d.store.setSetting(key, JSON.stringify(await c.req.json()));
+    return c.body(null, 204);
+  });
+  api.delete("/settings/:key", async (c) => {
+    const key = c.req.param("key");
+    if (!SETTINGS.test(key)) return c.text("not writable", 403);
+    await d.store.deleteSetting(key);
     return c.body(null, 204);
   });
   // frames.yml holds this while it renders, so two Figma renders never run at once.
