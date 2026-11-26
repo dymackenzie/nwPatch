@@ -42,7 +42,8 @@ const DAY = 86_400_000;
 export async function daily(d: Deps, now = new Date()) {
   for (const t of d.targets) {
     if (t.phase === "frozen") continue;
-    const channels = t.slack.channels.filter((c) => !c.endsWith("TBD"));
+    // The hotfix channel only; any later channels are just for intake.
+    const channels = t.slack.channels.slice(0, 1).filter((c) => !c.endsWith("TBD"));
 
     const expires = t.areas
       .map((a) => a.design?.figma?.token_expires)

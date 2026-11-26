@@ -294,6 +294,7 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
   if (e.user_team && team && e.user_team !== team) return;
 
   const thread = e.thread_ts && e.thread_ts !== e.ts ? e.thread_ts : null;
+  const target = targetForChannel(d.targets, e.channel);
   if (thread) {
     const qa = await d.store.getQaThread(e.channel, thread);
     if (qa) {
@@ -302,10 +303,15 @@ async function onMessage(d: Deps, e: MessageEvent, team?: string) {
       return;
     }
     const tickets = await d.store.ticketsInThread(e.channel, thread);
-    if (tickets.length && (await isMember(d.slack, e.user))) await onTicketThread(d, e, tickets);
-    return;
+    if (tickets.length) {
+      if (await isMember(d.slack, e.user)) await onTicketThread(d, e, tickets);
+      return;
+    }
+    // In a listed channel, a reply under an ordinary post (one the bot took in) counts like a
+    // QA-thread reply. That leaves out the bot's own posts and the frame pack's thread.
+    const frames = target?.areas.some((a) => a.design?.frame_pack.slack_thread === thread);
+    if (!target || frames || !(await d.store.getMessage(`${e.channel}-${thread}`))) return;
   }
-  const target = targetForChannel(d.targets, e.channel);
   if (target && (await isMember(d.slack, e.user)))
     await intake(d, e.channel, e, target.id, "channel", e.user);
 }

@@ -133,10 +133,11 @@ export const today = (at = new Date()) => {
   return `${p.year}-${p.month}-${p.day}`;
 };
 
-// An earlier message from the same person in the same thread that triage hasn't finished. This one
-// waits for it (up to the hold), so its triage sees the ticket that one made.
+// An earlier message from the same person in the same thread (or the post the thread hangs off)
+// that triage hasn't finished. This one waits for it (up to the hold), so its triage sees the
+// ticket that one made.
 const HELD =
-  "exists (select 1 from messages e where e.channel = m.channel and e.thread_ts is m.thread_ts and e.user = m.user and e.ts < m.ts and e.triaged_at is null and e.created_at > ?)";
+  "exists (select 1 from messages e where e.channel = m.channel and (e.thread_ts is m.thread_ts or e.ts = m.thread_ts) and e.user = m.user and e.ts < m.ts and e.triaged_at is null and e.created_at > ?)";
 
 function newId() {
   const bytes = crypto.getRandomValues(new Uint8Array(6));
