@@ -272,6 +272,79 @@ describe("intake", () => {
     expect(sent()).toEqual([`${QA}-101.000`, `${QA}-103.000`, `${QA}-102.000`]);
   });
 
+  describe("replies in a listed channel", () => {
+    // The target lists HOTFIX; its frame pack lives in the thread under 300.000.
+    async function setup() {
+      const s = store();
+      const made = makeDeps(s);
+      made.deps.targets = [
+        {
+          ...target,
+          areas: target.areas.map((a) =>
+            a.design
+              ? {
+                  ...a,
+                  design: {
+                    ...a.design,
+                    frame_pack: { ...a.design.frame_pack, slack_thread: "300.000" },
+                  },
+                }
+              : a,
+          ),
+        },
+      ];
+      const app = createApp(made.deps);
+      const post = async (channel: string, ts: string, user: string, thread_ts?: string) => {
+        const e = { type: "message", channel, ts, thread_ts, user, text: "x" };
+        await app.fetch(await slackRequest("/slack/events", event(e)));
+        await made.settle();
+      };
+      const sent = () => made.dispatched.map((x) => x.payload.message_id ?? x.type);
+      return { s, post, sent, ...made };
+    }
+
+    it("triages a reply under an ordinary post, and nothing in an unlisted channel, under the bot's own posts or in the frames thread", async () => {
+      const { s, post, sent } = await setup();
+      await post(HOTFIX, "100.000", MEMBER);
+      await post(HOTFIX, "101.000", DESIGNER, "100.000");
+      await post(QA, "102.000", MEMBER, "50.000");
+      // 90.000 is a post the bot never took in (its own, say).
+      await post(HOTFIX, "103.000", MEMBER, "90.000");
+      await post(HOTFIX, "300.000", LEAD);
+      await post(HOTFIX, "301.000", DESIGNER, "300.000");
+      expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`, `${HOTFIX}-300.000`]);
+      // Stored with its thread, so triage reads the post and the replies before it as context.
+      expect((await s.getMessage(`${HOTFIX}-101.000`))?.thread_ts).toBe("100.000");
+    });
+
+    it("still sends a reply in a ticket's thread to follow-up handling", async () => {
+      const { s, post, dispatched } = await setup();
+      // A single report keeps its own thread, so its ticket lives under the reporter's post.
+      await post(HOTFIX, "200.000", MEMBER);
+      const t = await newTicket(s, {
+        ...base,
+        message_id: `${HOTFIX}-200.000`,
+        state: "pr_open",
+        channel: HOTFIX,
+        thread_ts: "200.000",
+      });
+      await post(HOTFIX, "201.000", MEMBER, "200.000");
+      expect(dispatched.slice(1)).toEqual([
+        { type: "followup", payload: { ticket_id: t.id, ts: "201.000", target: T } },
+      ]);
+    });
+
+    it("holds a reply under the same person's own post until that post is triaged, so it joins its ticket", async () => {
+      const { s, post, sent, deps } = await setup();
+      await post(HOTFIX, "100.000", MEMBER);
+      await post(HOTFIX, "101.000", MEMBER, "100.000");
+      expect(sent()).toEqual([`${HOTFIX}-100.000`]);
+      await s.markTriaged(`${HOTFIX}-100.000`);
+      await tick(deps, new Date(Date.now() + 6 * 60_000));
+      expect(sent()).toEqual([`${HOTFIX}-100.000`, `${HOTFIX}-101.000`]);
+    });
+  });
+
   it("stops holding after 10 minutes when the first message never gets triaged", async () => {
     const s = store();
     await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
@@ -777,6 +850,8 @@ describe("queue and cron", () => {
     });
     const expiring = {
       ...target,
+      // A second listed channel is only for intake: nothing posts there.
+      slack: { ...target.slack, channels: [HOTFIX, QA] },
       areas: target.areas.map((a) => ({
         ...a,
         design: a.design && {
@@ -796,6 +871,9 @@ describe("queue and cron", () => {
     expect(posts.filter((p) => p.includes("digest"))).toHaveLength(1);
     expect(posts.find((p) => p.includes("digest"))).toContain("&lt;!here&gt; sticky navbar");
     expect(posts.some((p) => p.includes("expires in 14 days"))).toBe(true);
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.channel)).toEqual(
+      [HOTFIX, HOTFIX],
+    );
     expect(digestText(target, [])).toBeNull();
   });
 });
