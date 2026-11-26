@@ -8,7 +8,7 @@ The work the Worker can't do: everything with images, models, builds and git. Ea
 - `report.ts`: creates tickets, posts them, applies lead decisions, answers status questions, reacts on the source.
 - `fix.ts`: `prepare` (its own job, with secrets: checks the ticket and leaves its inputs in the Worker), then for the secret-free fix job `fetch` (OIDC to grant, inputs, files, the frame's band), `agent`, `gate` and `send` (screenshots and the result go to the Worker, never a job output); `prompt.ts` builds the agent's prompt from `playbooks/`; `agent.ts` runs `claude -p`; `gate.ts` checks paths, modes, binaries, dot paths, diff and line size and copied inputs against the merge base, and runs the checks.
 - `publish.ts`: the fresh-VM job that reads the result from the Worker, re-gates the patch and pushes the branch (and opens the draft PR when the target's `pr_gate` allows). `watch.ts`: previews, merges, deploys, reactions and the sync PR. `adapters.ts`: the `preview` and `runner` adapters.
-- `model.ts`: the one model seam. The Anthropic SDK when `ANTHROPIC_API_KEY` is set, otherwise the logged-in `claude` CLI, so the local harness needs no key.
+- `model.ts`: the one model seam. In Actions, the Anthropic SDK with the triage key, or through workload identity federation once its four repo variables are set (a fresh GitHub OIDC token for every call). Otherwise the logged-in `claude` CLI, so the local harness needs no key.
 - `shot.ts` and `frame.ts`: the screenshot and PNG tools the agent uses too.
 - `local.ts`: the local harness. `triage-fixture.ts`: triage over the HackCamp sample.
 

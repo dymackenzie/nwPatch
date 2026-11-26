@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { dirname, extname } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, extname, join } from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
+import { need } from "./lib.ts";
 
 export type Ask = {
   system: string;
@@ -30,13 +31,46 @@ const MEDIA: Record<string, "image/png" | "image/jpeg" | "image/gif" | "image/we
   ".webp": "image/webp",
 };
 
-// Actions has an API key; this Mac has the logged-in claude CLI instead. Same call either way.
-export const ask = <T>(a: Ask): Promise<Answer<T>> =>
-  process.env.ANTHROPIC_API_KEY ? viaSdk<T>(a) : viaCli<T>(a);
+// Workload identity federation (docs/setup.md step 13) once all four are set, the key until then.
+const FEDERATION = [
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "ANTHROPIC_ORGANIZATION_ID",
+  "ANTHROPIC_SERVICE_ACCOUNT_ID",
+  "ANTHROPIC_WORKSPACE_ID",
+];
 
-async function viaSdk<T>(a: Ask): Promise<Answer<T>> {
+// Actions has the triage key or federation; this Mac has the logged-in claude CLI instead.
+export async function ask<T>(a: Ask): Promise<Answer<T>> {
+  if (FEDERATION.every((k) => process.env[k])) return viaSdk<T>(a, await federatedClient());
+  if (process.env.ANTHROPIC_API_KEY) return viaSdk<T>(a, new Anthropic());
+  if (!process.env.GITHUB_ACTIONS) return viaCli<T>(a);
+  const missing = FEDERATION.filter((k) => !process.env[k]).join(", ");
+  throw new Error(
+    `No Anthropic access in this job: set the ANTHROPIC_API_KEY repo secret (docs/setup.md step 8), or all four federation variables (missing ${missing}; step 13).`,
+  );
+}
+
+// GitHub's OIDC tokens last about 5 minutes and each can be exchanged only once, so every call
+// writes a fresh one to the file the SDK reads when it exchanges.
+async function federatedClient() {
+  const url = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const request = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!url || !request) throw new Error("Anthropic federation needs id-token: write on this job.");
+  const res = await fetch(`${url}&audience=${encodeURIComponent("https://api.anthropic.com")}`, {
+    headers: { authorization: `Bearer ${request}` },
+  });
+  if (!res.ok) throw new Error(`github oidc ${res.status}`);
+  const file =
+    process.env.ANTHROPIC_IDENTITY_TOKEN_FILE ||
+    join(need("RUNNER_TEMP"), "anthropic-identity-token");
+  writeFileSync(file, ((await res.json()) as { value: string }).value, { mode: 0o600 });
+  process.env.ANTHROPIC_IDENTITY_TOKEN_FILE = file;
+  // null leaves ANTHROPIC_API_KEY unread, so the key never goes out alongside federation.
+  return new Anthropic({ apiKey: null, authToken: null });
+}
+
+async function viaSdk<T>(a: Ask, client: Anthropic): Promise<Answer<T>> {
   const model = MODELS[a.model ?? "small"];
-  const client = new Anthropic();
   const images = (a.images ?? []).map((p) => ({
     type: "image" as const,
     source: {
