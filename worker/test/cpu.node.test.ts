@@ -85,15 +85,59 @@ describe("CPU per request", () => {
       target: "nwhacks-2027",
       registered_by: LEAD,
     });
+    // Rows as triage and prepare leave them: an item with its screenshots, and a follow-up's inputs.
+    const item = JSON.stringify({
+      kind: "site-bug",
+      area: "site",
+      section: "faq",
+      device: "phone",
+      browser: "Safari",
+      viewport_words: "on my phone",
+      state: null,
+      summary: "FAQ answer text overflows its card at 393 px and the last line is cut off",
+      images: [0, 1],
+      duplicate_of: null,
+      question: null,
+      same_cause: null,
+      viewport: "393x852",
+      sections: ["faq"],
+      image_files: [0, 1].map((n) => ({
+        name: `IMG_10${n}.png`,
+        url: `https://files.slack.com/files-pri/T0NWPLUS-F0${n}ABCDEFGH/download/img_10${n}.png`,
+      })),
+    });
     for (let i = 0; i < 40; i++) {
-      await newTicket(store, {
+      const t = await newTicket(store, {
         message_id: `m${i}`,
         target: "nwhacks-2027",
         kind: "site-bug",
         state: "pr_open",
-        summary: `ticket ${i}`,
+        summary: `FAQ answer text overflows its card at 393 px, ticket ${i}`,
         section: "faq",
+        item,
       });
+      await store.setInputs(
+        t.id,
+        JSON.stringify({
+          mode: "followup",
+          ticket: { ...t, inputs: null },
+          base: "nwhacks2027_dev",
+          branch: `hotfix/faq-faq-answer-overflows-${t.id}`,
+          repo: "nwplus/external-templates",
+          site_url: "https://dev-nwplus-nwhacks2027.web.app",
+          text: "the faq answer is cut off on my phone, screenshot attached ".repeat(4),
+          thread: Array.from({ length: 12 }, (_, n) => ({
+            author: n % 3 ? "member" : "lead",
+            text: "still cut off at the bottom on an iphone 15, can you check the padding ".repeat(
+              2,
+            ),
+          })),
+          files: JSON.parse(item).image_files.map((f: object) => ({ ...f, source: "slack" })),
+          images: [0, 1],
+          frame: { file: 1, label: "faq-phone", page: false, width: 393 },
+          hashes: ["a", "b"].map((c) => c.repeat(64)),
+        }),
+      );
     }
     const { deps, settle } = makeDeps(store);
     const kit = await oidcKit();
