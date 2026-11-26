@@ -111,7 +111,7 @@ Post a message in the hotfix channel, pin it, and put its ts in `frame_pack.slac
 3. A workflow that deletes a PR's preview channels when it closes.
 4. Branch protection (an org admin turns this on): a PR with one approval and no force pushes on `nwhacks2027_main`; no force pushes or deletion on `nwhacks2027_dev`.
 
-Until it lands, `pr_gate: none` keeps a person between the agent's code and those workflows: the bot pushes the branch and a lead opens the PR after reading the diff. Once it lands, set `pr_gate: environment`, commit and redeploy, and the bot opens draft PRs itself.
+Until it lands, `pr_gate: none` keeps a person between the agent's code and those workflows: the bot pushes the branch and a lead opens the PR after reading the diff. A follow-up on a PR that's already open goes to a side branch instead, and a lead reads its diff and presses Push to the PR. Once it lands, set `pr_gate: environment`, commit and redeploy, and the bot opens draft PRs itself.
 
 ## 11. Count the preview channels
 
@@ -145,7 +145,7 @@ The presser's own plan limits, and the ticket records whose plan ran it. Several
 
 It stops the agent and the site's build from using sudo, from reading other processes (so they can't pull the token out of the runner's memory), and from sending data to any server that isn't on the allowlist.
 
-It doesn't stop a report written to target the bot from getting the agent to leak the token through the hosts that have to stay open. Anthropic's API is one: it accepts any account's key, so a key planted in the report plus the Files API is a way to send the token to someone else's account. The Firebase and Fonts hosts are another, because they sit on Google's shared API front ends, the same IPs that serve many other Google services. DNS lookups are a third.
+It doesn't stop a report written to target the bot from getting the agent to leak the token through the hosts that have to stay open. Anthropic's API is one: it accepts any account's key, so a key planted in the report plus the Files API is a way to send the token to someone else's account. The Firebase and Fonts hosts are another, because they sit on Google's shared API front ends, the same IPs that serve many other Google services. DNS lookups are a third. The fix itself is a fourth, and needs no network at all: the agent can read its own token and write it into the patch or the summary, which publish pushes to the target repo and posts in Slack. Both gates and publish refuse lines and summaries that look like a key or token (`sk-ant-`, `xoxb-` and the like), but a token written in pieces or encoded still gets through.
 
 So read the report before you press, and rotate your token after launch week, or straight away if a report looks crafted (instructions aimed at the bot, odd links, a key pasted in). The API path keeps no credential on the VM at all, which is why it stays the default.
 

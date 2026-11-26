@@ -2,17 +2,17 @@
 
 Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 are unit and Worker tested but have never run against real Slack, GitHub or Cloudflare.
 
-## Audit (2026-11-26), nothing fixed yet
+## Audit (2026-11-26)
 
-Must fix before QA traffic builds:
+Fixed, each with a test: 1 (follow-ups on an open PR under pr_gate none go to a side branch, pushed by a lead's Push to the PR), 2, 3, 4, 5, 7 to 12, and the budget day now ends at midnight in Vancouver.
 
-1. Under pr_gate none, follow-up commits push straight onto a PR a lead opened, so the target's PR workflows run unread agent code with the deploy key (jobs/src/publish.ts:205). You decide: side branch with a compare link, or no follow-ups on open PRs.
-2. A ticket with a PR that lands in failed (failed deploy, crashed or timed-out follow-up) loops forever after Retry: prepare returns quietly and the cron re-sends it every 30 minutes (jobs/src/fix.ts:217).
-3. A triage job that fails loses the report: triaged_at is never read (worker/src/store.ts:172).
-4. Replies a minute or two apart in one thread get triaged side by side and make duplicate tickets (jobs/src/load.ts:215).
-5. prepare copies the old inputs into the new ones, so they double every run (jobs/src/fix.ts:327).
+Left for after QA:
 
-Should fix: fix-mode force-push can drop a person's commits; every reply on an open fix runs the agent, and an empty patch says "didn't apply"; the agent prompt doesn't fence untrusted text; the sandbox paragraph misses the patch and summary as a leak route; a refused plan press strands the ticket in queued; the watcher's browser inherits the job's secrets. Nice to have: the proxy answers 400 on a network blip; dead code (parseFigmaLink, diffSince, small-change and question kinds); duplicated price table and button builders.
+6. Fix-mode force-push can drop a person's commits on the bot's branch: the lease is read right before the push (jobs/src/publish.ts, the force-with-lease push).
+13. Dead code: parseFigmaLink (jobs/src/frames.ts) and its test, diffSince (jobs/src/gate.ts), the small-change and question kinds (targets/src/schema.ts) and playbooks/small-change.md.
+14. Copies that must change together: the price table (worker/src/grants.ts, jobs/src/model.ts) and the plan and push button builders (worker/src/app.ts, jobs/src/report.ts, jobs/src/publish.ts); move both into targets/src/shared.ts.
+
+Also open: every reply on an open fix still starts a full agent run (only the empty-patch message changed), and a side branch nobody pushes stays on the target repo until someone deletes it.
 
 ## You (Mackenzie)
 
