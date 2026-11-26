@@ -163,7 +163,7 @@ const seen = (r: Report) => r.files.filter((f) => f.path);
 const missing = (r: Report) => r.files.filter((f) => !f.path);
 
 // Angle brackets out of untrusted text, so nothing in it can close a fence early.
-const fence = (s: string) => s.replace(/</g, "\u2039").replace(/>/g, "\u203a");
+export const fence = (s: string) => s.replace(/</g, "\u2039").replace(/>/g, "\u203a");
 
 export function triagePrompt(target: Target, r: Report, open: OpenTicket[]) {
   const area = target.areas[0];

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { siteUrl } from "@nwplus/hotfix-targets/helpers";
+import { fence } from "./triage.ts";
 
 export const ROOT = new URL("../../", import.meta.url).pathname;
 export const SHOT = join(ROOT, "jobs/src/shot.ts");
@@ -91,7 +92,7 @@ export function assemblePrompt(o: {
   }
   if (o.followup) {
     parts.push(
-      `# This is a follow-up\n\nThe branch already has a fix (diff below). Someone replied in the ticket thread. Change the branch to address the reply, then take new before and after shots (before is the branch as it is now).\n\n<thread>\n${o.followup.thread.map((m) => `${m.author}: ${m.text}`).join("\n")}\n</thread>\n\n<diff>\n${o.followup.diff.slice(0, 20_000)}\n</diff>`,
+      `# This is a follow-up\n\nThe branch already has a fix (diff below). Someone replied in the ticket thread. Change the branch to address the reply, then take new before and after shots (before is the branch as it is now).\n\n<thread>\n${o.followup.thread.map((m) => `${m.author}: ${fence(m.text)}`).join("\n")}\n</thread>\n\n<diff>\n${o.followup.diff.slice(0, 20_000)}\n</diff>`,
     );
   }
   parts.push(
@@ -103,9 +104,10 @@ export function assemblePrompt(o: {
       `kind: ${ticket.kind}`,
       `section: ${ticket.sections.join(", ")}`,
       `device: ${ticket.device ?? "unknown"}, viewport: ${viewport}${ticket.viewport ? "" : " (assumed)"}, browser: ${ticket.browser ?? "unknown"}`,
-      `summary: ${ticket.summary}`,
+      // Angle brackets swapped out, so nothing in the report can close a block early.
+      `summary: ${fence(ticket.summary)}`,
       "original message:",
-      ticket.text,
+      fence(ticket.text),
       "</ticket>",
     ].join("\n"),
   );
