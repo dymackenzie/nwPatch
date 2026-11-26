@@ -120,6 +120,25 @@ describe("gate", () => {
     );
   });
 
+  it("refuses added lines that look like a key or token, but not a Firebase web key", () => {
+    const patch = (line: string) =>
+      `diff --git a/src/a.tsx b/src/a.tsx\n--- a/src/a.tsx\n+++ b/src/a.tsx\n@@ -1 +1 @@\n-x\n+${line}\n`;
+    for (const secret of [
+      "// sk-ant-oat01-abc",
+      "const t = 'xoxb-123-456'",
+      "ghp_0123456789abcdef",
+      "github_pat_11ABCDEF",
+      "-----BEGIN OPENSSH PRIVATE KEY-----",
+    ]) {
+      expect(gate([change({})], area, { patch: patch(secret) }).reasons, secret).toContain(
+        "an added line looks like a key or token",
+      );
+    }
+    expect(gate([change({})], area, { patch: patch("apiKey: 'AIzaSyD-public-web-key'") }).ok).toBe(
+      true,
+    );
+  });
+
   it("refuses a file that copies one of the ticket's images", () => {
     const r = repo();
     const shot = Buffer.from([137, 80, 78, 71, 0, 9, 9, 9]);
