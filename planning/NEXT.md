@@ -2,6 +2,18 @@
 
 Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 are unit and Worker tested but have never run against real Slack, GitHub or Cloudflare.
 
+## Audit (2026-11-26), nothing fixed yet
+
+Must fix before QA traffic builds:
+
+1. Under pr_gate none, follow-up commits push straight onto a PR a lead opened, so the target's PR workflows run unread agent code with the deploy key (jobs/src/publish.ts:205). You decide: side branch with a compare link, or no follow-ups on open PRs.
+2. A ticket with a PR that lands in failed (failed deploy, crashed or timed-out follow-up) loops forever after Retry: prepare returns quietly and the cron re-sends it every 30 minutes (jobs/src/fix.ts:217).
+3. A triage job that fails loses the report: triaged_at is never read (worker/src/store.ts:172).
+4. Replies a minute or two apart in one thread get triaged side by side and make duplicate tickets (jobs/src/load.ts:215).
+5. prepare copies the old inputs into the new ones, so they double every run (jobs/src/fix.ts:327).
+
+Should fix: fix-mode force-push can drop a person's commits; every reply on an open fix runs the agent, and an empty patch says "didn't apply"; the agent prompt doesn't fence untrusted text; the sandbox paragraph misses the patch and summary as a leak route; a refused plan press strands the ticket in queued; the watcher's browser inherits the job's secrets. Nice to have: the proxy answers 400 on a network blip; dead code (parseFigmaLink, diffSince, small-change and question kinds); duplicated price table and button builders.
+
 ## You (Mackenzie)
 
 1. Read and rewrite README.md in your words. ZeroGPT scores the draft at 100%, and your own PR sample scores 53.9%, so no assistant rewrite will get it under 10%.
