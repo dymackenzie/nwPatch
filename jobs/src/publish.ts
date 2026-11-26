@@ -7,7 +7,7 @@ import { getTarget } from "@nwplus/hotfix-targets/load";
 import { slackText } from "@nwplus/hotfix-targets/shared";
 import { z } from "zod";
 import type { Inputs } from "./fix.ts";
-import { type GateResult, gate, inspect, mergeBase } from "./gate.ts";
+import { CREDENTIAL, type GateResult, gate, inspect, mergeBase } from "./gate.ts";
 import { api, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
 import { planButton } from "./report.ts";
 
@@ -142,8 +142,23 @@ export const splitMessageId = (id: string) => {
 };
 
 // Runs on a fresh VM: applies the patch, gates it again with trusted code, then pushes. It never
-// runs the patched code, so its tokens never meet anything the agent touched.
+// runs the patched code, so its tokens never meet anything the agent touched. Anything unexpected
+// still leaves a fix where Retry reaches it, and a follow-up back on its open PR.
 export async function publish(ticketId: string, checkout: string) {
+  try {
+    await publishRun(ticketId, checkout);
+  } catch (e) {
+    const t = await api<Ticket>(`/tickets/${ticketId}`).catch(() => null);
+    const followup = (JSON.parse(t?.inputs ?? "{}") as Partial<Inputs>).mode === "followup";
+    await api(`/tickets/${ticketId}`, {
+      method: "PATCH",
+      body: { state: followup ? "pr_open" : "failed", error: "publishing failed" },
+    }).catch(() => null);
+    throw e;
+  }
+}
+
+async function publishRun(ticketId: string, checkout: string) {
   const t = await api<Ticket>(`/tickets/${ticketId}`);
   if (!t?.inputs) return;
   const inputs = JSON.parse(t.inputs) as Inputs;
@@ -174,7 +189,14 @@ export async function publish(ticketId: string, checkout: string) {
   if (result.agent_limit && t.auth === "subscription")
     return planLimit(t, followup, result.agent_limit.resets);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
+  if (followup && !result.patch.trim()) {
+    await api(`/tickets/${t.id}`, { method: "PATCH", body: { state: "pr_open", error: null } });
+    return void (await say("Nothing in the reply needed a change."));
+  }
   if (!result.gate_ok) return fail(result.gate_reasons.join("; ") || "the gate failed");
+  // The summary goes in Slack and, under pr_gate environment, the PR.
+  if (CREDENTIAL.test(result.summary))
+    return fail("the summary looks like it holds a key or token");
 
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: checkout, stdio: "pipe", encoding: "utf8" });
@@ -189,8 +211,18 @@ export async function publish(ticketId: string, checkout: string) {
   const again = gate(changes, area, { patch, forbidden: new Set(inputs.hashes ?? []) });
   if (!again.ok) return fail(again.reasons.join("; "));
 
+  // Looked up before any push: under pr_gate none, an open PR's branch is never pushed directly.
+  const owner = target.repo.split("/")[0];
+  const existing = await github<{ number: number; html_url: string }[]>(
+    `/repos/${target.repo}/pulls?head=${owner}:${encodeURIComponent(t.branch)}&state=open`,
+  );
+  let pr = existing[0] ?? null;
+  if (pr && !followup && target.pr_gate === "none")
+    return fail(`the branch already has an open PR, ${pr.html_url}`);
+
   const who = await identity();
   git("checkout", "-B", t.branch);
+  const head = git("rev-parse", "HEAD").trim();
   git(
     "-c",
     `user.name=${who.name}`,
@@ -200,9 +232,27 @@ export async function publish(ticketId: string, checkout: string) {
     "-m",
     prTitle(t.section, t.summary),
   );
+  const commit = git("rev-parse", "HEAD").trim();
   // The token goes in the URL for this push only; the checkout never stored credentials.
   const remote = `https://x-access-token:${need("GH_TOKEN")}@github.com/${target.repo}.git`;
-  if (followup) {
+  // pr_gate none: external-templates' PR workflows build a PR's code with its deploy key as soon as
+  // the branch moves, so a follow-up on an open PR goes to a side branch that a lead reads, then
+  // pushes with a button. A side branch matches none of its triggers (pull_request, and pushes to
+  // the two site branches), so pushing one runs nothing there.
+  const side =
+    followup && pr && target.pr_gate === "none"
+      ? `hotfix/${t.id}-followup-${commit.slice(0, 7)}`
+      : null;
+  if (side) {
+    git("push", remote, `HEAD:refs/heads/${side}`);
+    const old = await api<{ side?: string } | null>(`/settings/push:${t.id}`);
+    await api(`/settings/push:${t.id}`, { method: "PUT", body: { side, head, commit } });
+    // Every follow-up is built on the PR's head, so only the newest one can go in.
+    if (old?.side && old.side !== side)
+      await github(`/repos/${target.repo}/git/refs/heads/${old.side}`, {
+        method: "DELETE",
+      }).catch(() => null);
+  } else if (followup) {
     git("push", remote, `HEAD:refs/heads/${t.branch}`);
   } else {
     // A retry after a half-finished publish may find the branch already there: replace it, but
@@ -217,11 +267,6 @@ export async function publish(ticketId: string, checkout: string) {
   }
 
   const summary = slackText(prText(result.summary)) || "Fixed.";
-  const owner = target.repo.split("/")[0];
-  const existing = await github<{ number: number; html_url: string }[]>(
-    `/repos/${target.repo}/pulls?head=${owner}:${encodeURIComponent(t.branch)}&state=open`,
-  );
-  let pr = existing[0] ?? null;
   // pr_gate none: the target's PR workflows would run this code with deploy secrets before anyone
   // read it, so a lead opens the PR after reading the diff. environment: those workflows wait for
   // a lead's approval, so the bot can open the draft itself.
@@ -246,7 +291,14 @@ export async function publish(ticketId: string, checkout: string) {
     });
   await api(`/tickets/${t.id}`, { method: "PATCH", body: patchBody });
 
-  if (pr) {
+  if (side && thread) {
+    const compare = `https://github.com/${target.repo}/compare/${t.branch}...${side}`;
+    const text = `${summary}\nThis follow-up waits on <${compare}|a side branch>, so the PR's checks don't run it before a lead reads it. A lead reads the diff, then presses Push to the PR.`;
+    await post(thread.channel, thread.ts, text, [
+      { type: "section", text: { type: "mrkdwn", text } },
+      { type: "actions", elements: [button("Push to the PR", "push_followup", t.id)] },
+    ]);
+  } else if (pr) {
     const gateNote =
       target.pr_gate === "environment" && !followup
         ? " The preview waits for a lead to approve the deploy:"
@@ -267,14 +319,5 @@ export async function publish(ticketId: string, checkout: string) {
 if (import.meta.main) {
   const [ticketId, checkout] = process.argv.slice(2);
   if (!ticketId || !checkout) throw new Error("usage: publish.ts <ticket> <checkout>");
-  try {
-    await publish(ticketId, checkout);
-  } catch (e) {
-    // Anything unexpected still leaves the ticket where a Retry can reach it.
-    await api(`/tickets/${ticketId}`, {
-      method: "PATCH",
-      body: { state: "failed", error: "publishing failed" },
-    }).catch(() => null);
-    throw e;
-  }
+  await publish(ticketId, checkout);
 }
