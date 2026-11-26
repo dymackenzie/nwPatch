@@ -218,11 +218,27 @@ export async function load(messageId: string, dir: string) {
     return null;
   }
   const open = await api<
-    { id: string; kind: string; state: string; section: string | null; summary: string }[]
+    {
+      id: string;
+      kind: string;
+      state: string;
+      section: string | null;
+      summary: string;
+      message_id: string;
+    }[]
   >(`/tickets?target=${r.target}&open=1`);
+  // A reply is most often about the ticket the post it replies to made.
+  const parent = r.thread_ts ? `${r.channel}-${r.thread_ts}` : null;
   writeJson(
     join(dir, "open.json"),
-    open.map(({ id, kind, state, section, summary }) => ({ id, kind, state, section, summary })),
+    open.map(({ id, kind, state, section, summary, message_id }) => ({
+      id,
+      kind,
+      state,
+      section,
+      summary,
+      ...(message_id === parent ? { parent: true } : {}),
+    })),
   );
   return r;
 }

@@ -117,6 +117,8 @@ export type OpenTicket = {
   state: string;
   section: string | null;
   summary: string;
+  // Made from the post this message replies to.
+  parent?: boolean;
 };
 
 export const SYSTEM = `You triage QA feedback on a club's websites. People reply in a Slack QA thread under a staging link, or post in a hotfix channel. Most replies are not reports. Return what the message reports, as a list of items, and nothing it doesn't.
@@ -134,7 +136,7 @@ Kinds:
 
 Return no items at all for praise, chatter, thanks, jokes, pings (@group), coordination between people that doesn't ask for a change to the site ("can you send testimonials by tomorrow"), status questions, decisions or confirmations ("it's done", "we are keeping ubc", "changes are made"), and agreement with an earlier suggestion ("good idea", "+1"). A short reply that only adds to the message above it ("but the behaviour on www is diff") adds nothing new: no items.
 
-A request for a change to the site is a report even when it's addressed to a teammate ("@x can you add In-Person Event next to the date?"). A reply with a screenshot (even one the bot couldn't load) and any problem wording (cut off, cutoff, broken, overlaps, off-centre, can't read) is always a report, however short: "Half screen sizes cause cutoff" is one item. Use the screenshot or the thread for the section, or "unknown". If it's the same problem as an open ticket (often one from the message just before), return it as a duplicate of that ticket so its screenshot joins it; never return nothing for it.
+A request for a change to the site is a report even when it's addressed to a teammate ("@x can you add In-Person Event next to the date?"). A reply with a screenshot (even one the bot couldn't load) and any problem wording (cut off, cutoff, broken, overlaps, off-centre, can't read) is always a report, however short: "Half screen sizes cause cutoff" is one item. Use the screenshot or the thread for the section, or "unknown". If it's the same problem as an open ticket (often one from the message just before, or the one made from the post it replies to), return it as a duplicate of that ticket so its screenshot joins it; never return nothing for it.
 
 One message often lists many things; split every distinct point into its own item, keeping the section headings it uses. Sub-bullets that are a separate point are separate items. Several items with the same cause (particles over text in several sections) each get the same short same_cause slug, like "particles-over-text"; leave same_cause null otherwise.
 
@@ -177,7 +179,7 @@ export function triagePrompt(target: Target, r: Report, open: OpenTicket[]) {
       ? open
           .map(
             (t) =>
-              `- ${t.id} [${t.kind}, ${t.state}] ${fence(t.section ?? "?")}: ${fence(t.summary)}`,
+              `- ${t.id} [${t.kind}, ${t.state}] ${fence(t.section ?? "?")}: ${fence(t.summary)}${t.parent ? " (made from the post this message replies to)" : ""}`,
           )
           .join("\n")
       : "(none)",

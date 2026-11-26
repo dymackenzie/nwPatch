@@ -156,7 +156,7 @@ export async function report(dir: string) {
 
   const state = await api<State>(`/state/${target.id}`);
   const hotfix = target.slack.channels[0] as string;
-  const topLevelHere = !r.thread_ts && target.slack.channels.includes(r.channel);
+  const topLevelHere = !r.thread_ts && r.channel === hotfix;
   const reportable = t.items.filter((it) => it.kind !== "duplicate" && it.kind !== "not_site");
   const plan = await plansOn();
   const link = (
