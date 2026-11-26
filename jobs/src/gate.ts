@@ -25,6 +25,9 @@ export type GateArea = Pick<Area, "paths" | "max_diff" | "binary_paths" | "binar
 
 const MAX_PATCH = 64 * 1024;
 const MAX_LINE = 500;
+// The shapes of the keys and tokens a run could reach: Anthropic, Slack, GitHub, a private key.
+// Not Firebase web keys, which ship in the site's JS by design. An encoded token still gets past.
+export const CREDENTIAL = /sk-ant-|xox[bpa]-|ghp_|github_pat_|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 const LINK = "120000";
 const GITLINK = "160000";
 const FILE = "100644";
@@ -64,10 +67,11 @@ export function gate(
   if (o.patch !== undefined) {
     if (Buffer.byteLength(o.patch) > MAX_PATCH)
       reasons.push(`the patch is over ${MAX_PATCH / 1024} KB`);
-    const long = o.patch
-      .split("\n")
-      .some((l) => l.startsWith("+") && !l.startsWith("+++") && l.length - 1 > MAX_LINE);
-    if (long) reasons.push(`an added line is over ${MAX_LINE} characters`);
+    const added = o.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+    if (added.some((l) => l.length - 1 > MAX_LINE))
+      reasons.push(`an added line is over ${MAX_LINE} characters`);
+    if (added.some((l) => CREDENTIAL.test(l)))
+      reasons.push("an added line looks like a key or token");
   }
   return { ok: reasons.length === 0, reasons, files: changes.length, lines, changes };
 }
