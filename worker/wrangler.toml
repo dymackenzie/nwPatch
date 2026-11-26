@@ -8,7 +8,7 @@ command = "pnpm --filter @nwplus/hotfix-targets json"
 watch_dir = "../targets"
 
 [vars]
-BOT_REPO = "nwplus/hotfix-bot"
+BOT_REPO = "dymackenzie/hotfix-bot"
 # Only OIDC tokens from ticket.yml on this ref get a grant.
 BOT_REF = "refs/heads/main"
 OIDC_AUDIENCE = "hotfix-bot"
@@ -22,7 +22,7 @@ PLAN_OWNERS = ""
 [[d1_databases]]
 binding = "DB"
 database_name = "hotfix-bot"
-database_id = "REPLACE_AFTER_wrangler_d1_create"
+database_id = "184a3bdf-0ea8-41b8-8bf2-9b6418d88659"
 migrations_dir = "migrations"
 
 # One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches and drains the queue,
