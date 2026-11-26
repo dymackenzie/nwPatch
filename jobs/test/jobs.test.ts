@@ -12,6 +12,19 @@ import { pushFollowup } from "../src/push.ts";
 import { report } from "../src/report.ts";
 import { watch } from "../src/watch.ts";
 
+// The real target file, except a test can give it extra channels.
+const channels = vi.hoisted(() => ({ list: null as string[] | null }));
+vi.mock("@nwplus/hotfix-targets/load", async (real) => {
+  const mod = await real<typeof import("@nwplus/hotfix-targets/load")>();
+  return {
+    ...mod,
+    getTarget: (id: string) => {
+      const t = mod.getTarget(id);
+      return channels.list ? { ...t, slack: { ...t.slack, channels: channels.list } } : t;
+    },
+  };
+});
+
 // No real browser in these tests; the screenshot tool has its own.
 vi.mock("../src/shot.ts", () => ({
   shot: async () => ({}),
@@ -220,6 +233,25 @@ describe("report", () => {
     await report(dir([item()], { ticket: "abc123" }));
     expect(sent("POST", /\/api\/tickets$/)).toEqual([]);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ state: "queued" });
+  });
+
+  it("posts a single report from a later listed channel to the hotfix channel, not its own thread", async () => {
+    channels.list = ["C0HOTFIX", "C0QA"];
+    try {
+      on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+      on("POST", /\/api\/tickets$/, () => ({ ...ticket({ post_ts: null }), created: true }), 201);
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+      on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+      await report(dir([item()], { thread_ts: null }));
+      const posted = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+      expect(posted?.channel).toBe("C0HOTFIX");
+      expect(posted?.thread_ts).toBeUndefined();
+      expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({
+        channel: "C0HOTFIX",
+      });
+    } finally {
+      channels.list = null;
+    }
   });
 
   it("adds nothing twice when a resend finds its message already counted on the first ticket", async () => {
@@ -798,6 +830,37 @@ describe("load", () => {
     on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
     expect(await load("C0QA-100.000", mkdtempSync(join(tmpdir(), "load-")))).toBeNull();
     expect(sent("POST", /slack\.com/)).toEqual([]);
+  });
+
+  it("marks the open ticket a reply's own post made, so triage can file the reply under it", async () => {
+    on("GET", /\/api\/messages\/C0QA-101\.000$/, () => ({
+      ...row,
+      ts: "101.000",
+      thread_ts: "100.000",
+    }));
+    on("POST", /conversations\.replies/, () => ({
+      ok: true,
+      messages: [
+        { ts: "100.000", user: "U1", text: "the faq is cut off" },
+        { ts: "101.000", user: "U1", text: "here's the screenshot" },
+      ],
+    }));
+    on("GET", /\/api\/tickets\?target=/, () => [
+      ticket({ id: "abc123", message_id: "C0QA-100.000" }),
+      ticket({ id: "def456", message_id: "C0QA-7.000" }),
+    ]);
+    const d = mkdtempSync(join(tmpdir(), "load-"));
+    expect((await load("C0QA-101.000", d))?.context).toEqual([
+      { author: "member-1", text: "the faq is cut off" },
+    ]);
+    const open = JSON.parse(readFileSync(join(d, "open.json"), "utf8")) as {
+      id: string;
+      parent?: boolean;
+    }[];
+    expect(open.map((t) => [t.id, t.parent ?? false])).toEqual([
+      ["abc123", true],
+      ["def456", false],
+    ]);
   });
 });
 
