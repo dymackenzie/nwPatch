@@ -5,7 +5,7 @@ import { digestText } from "../src/digest.ts";
 import { GRANT_MS } from "../src/grants.ts";
 import worker from "../src/index.ts";
 import { verifySlack } from "../src/slack.ts";
-import { D1Store, type Ticket } from "../src/store.ts";
+import { D1Store, type Ticket, today } from "../src/store.ts";
 import {
   api,
   DESIGNER,
@@ -247,6 +247,66 @@ describe("intake", () => {
     expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${QA}-300.000` } }]);
     await tick(deps);
     expect(dispatched).toHaveLength(1);
+  });
+
+  it("holds a second message from the same person in a thread until the first is triaged, and nobody else's", async () => {
+    const s = store();
+    await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    const post = async (ts: string, user: string) => {
+      const e = { type: "message", channel: QA, ts, thread_ts: "100.000", user, text: "x" };
+      await app.fetch(await slackRequest("/slack/events", event(e)));
+      await settle();
+    };
+    await post("101.000", MEMBER);
+    await post("102.000", MEMBER);
+    await post("103.000", DESIGNER);
+    const sent = () => dispatched.map((x) => x.payload.message_id);
+    expect(sent()).toEqual([`${QA}-101.000`, `${QA}-103.000`]);
+    const later = new Date(Date.now() + 6 * 60_000);
+    await tick(deps, later);
+    expect(sent()).toHaveLength(2);
+    await s.markTriaged(`${QA}-101.000`);
+    await tick(deps, later);
+    expect(sent()).toEqual([`${QA}-101.000`, `${QA}-103.000`, `${QA}-102.000`]);
+  });
+
+  it("stops holding after 10 minutes when the first message never gets triaged", async () => {
+    const s = store();
+    await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const app = createApp(deps);
+    for (const ts of ["101.000", "102.000"]) {
+      const e = { type: "message", channel: QA, ts, thread_ts: "100.000", user: MEMBER, text: "x" };
+      await app.fetch(await slackRequest("/slack/events", event(e)));
+      await settle();
+    }
+    expect(dispatched).toHaveLength(1);
+    await tick(deps, new Date(Date.now() + 11 * 60_000));
+    expect(dispatched.map((x) => x.payload.message_id)).toEqual([`${QA}-101.000`, `${QA}-102.000`]);
+  });
+
+  it("sends a message whose triage never finished again, 3 times at most, in its first 2 hours", async () => {
+    const s = store();
+    const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+    await message(s, `${QA}-300.000`, MEMBER);
+    await message(s, `${QA}-301.000`, LEAD);
+    await message(s, `${QA}-302.000`, DESIGNER);
+    await env.DB.prepare("update messages set created_at = ?, dispatched_at = ?")
+      .bind(ago(30), ago(25))
+      .run();
+    await s.markTriaged(`${QA}-301.000`);
+    await env.DB.prepare("update messages set created_at = ? where id = ?")
+      .bind(ago(180), `${QA}-302.000`)
+      .run();
+    const { deps, dispatched } = makeDeps(s);
+    for (let i = 0; i < 5; i++) {
+      await tick(deps);
+      await env.DB.prepare("update messages set dispatched_at = ?").bind(ago(25)).run();
+    }
+    expect(dispatched.map((x) => x.payload.message_id)).toEqual(Array(3).fill(`${QA}-300.000`));
+    expect((await s.getMessage(`${QA}-300.000`))?.resent).toBe(3);
   });
 });
 
@@ -537,6 +597,49 @@ describe("controls", () => {
     expect(dispatched).toEqual([{ type: "fix", payload: { ticket_id: t.id, target: T } }]);
   });
 
+  it("pushes a side-branch follow-up only on a lead's press, and only when one is waiting", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: "m",
+      state: "pr_open",
+      channel: HOTFIX,
+      thread_ts: "800.000",
+    });
+    const { deps, dispatched, settle } = makeDeps(s);
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(deps);
+    const press = async (user: string) => {
+      const p = {
+        type: "block_actions",
+        user: { id: user },
+        channel: { id: HOTFIX },
+        message: { ts: "1" },
+        response_url: "https://hooks.slack.test/r",
+        actions: [{ action_id: "push_followup", value: t.id }],
+      };
+      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+      await settle();
+    };
+    await press(LEAD);
+    expect(replies).toEqual(["There's no follow-up waiting to be pushed."]);
+    await s.setSetting(
+      `push:${t.id}`,
+      JSON.stringify({ side: "hotfix/x", head: "a", commit: "b" }),
+    );
+    await press(MEMBER);
+    expect(replies.at(-1)).toBe("Only leads can do that.");
+    expect(dispatched).toEqual([]);
+    await press(LEAD);
+    expect(dispatched).toEqual([
+      { type: "push_followup", payload: { ticket_id: t.id, target: T } },
+    ]);
+  });
+
   it("answers /hotfix status, pause and frames refresh, with the lead check and the cooldown", async () => {
     const s = store();
     await newTicket(s, {
@@ -596,6 +699,12 @@ describe("controls", () => {
 });
 
 describe("queue and cron", () => {
+  it("counts the budget's day in Vancouver, so it resets at local midnight", () => {
+    // BC stays on daylight time from 2026, so its midnight is 07:00 UTC all year.
+    expect(today(new Date("2026-11-27T06:59:00Z"))).toBe("2026-11-26");
+    expect(today(new Date("2026-11-27T07:01:00Z"))).toBe("2026-11-27");
+  });
+
   it("runs at most 3 fixes at once and holds the rest", async () => {
     const s = store();
     const ids: string[] = [];
@@ -887,6 +996,7 @@ describe("OIDC grants", () => {
     const made = makeDeps(s);
     const seen: { url: string; headers: Record<string, string>; body?: string }[] = [];
     let sse = "";
+    let down = false;
     made.deps.fetcher = async (input, init) => {
       const url = String(input);
       seen.push({
@@ -894,6 +1004,7 @@ describe("OIDC grants", () => {
         headers: Object.fromEntries(new Headers(init?.headers).entries()),
         body: typeof init?.body === "string" ? init.body : undefined,
       });
+      if (down && url.startsWith("https://api.anthropic.com")) throw new TypeError("fetch failed");
       if (url === "https://jwks.test/keys") return Response.json(kit.jwks);
       if (url.endsWith("/redirect.png"))
         return new Response(null, {
@@ -942,6 +1053,9 @@ describe("OIDC grants", () => {
       seen,
       setSse: (v: string) => {
         sse = v;
+      },
+      setDown: () => {
+        down = true;
       },
       ...made,
     };
@@ -1156,6 +1270,20 @@ describe("OIDC grants", () => {
       await s.setSetting(`paused:${T}`, "0");
       await s.addCost("x", T, 40);
       expect((await call(app, token)).status).toBe(403);
+    });
+
+    it("answers 529 when Anthropic can't be reached, so Claude Code waits and retries", async () => {
+      const { app, grant, setDown } = await setup();
+      const token = await grant();
+      setDown();
+      const res = await call(app, token);
+      expect(res.status).toBe(529);
+      expect(await res.json()).toMatchObject({ error: { type: "overloaded_error" } });
+      const g = (await env.DB.prepare("select spent, inflight from grants").first()) as {
+        spent: number;
+        inflight: number;
+      };
+      expect(g).toEqual({ spent: 0, inflight: 0 });
     });
 
     it("clamps max_tokens on what it forwards", async () => {
