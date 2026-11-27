@@ -123,18 +123,20 @@ export function ticketBlocks(
   const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
     .filter(Boolean)
     .join(" · ");
+  // The source link has an empty label (a zero-width space): nothing shows, but with unfurl_links on
+  // the post still gets the reporter's message as a preview card.
+  const source = link ? `<${link}|​>` : "";
   const blocks: unknown[] = [
     {
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}`,
+        text: `*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}${source}`,
       },
     },
   ];
-  const context = [...extra, link ? `<${link}|Source message>` : null].filter(Boolean);
-  if (context.length)
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: context.join(" · ") }] });
+  if (extra.length)
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: extra.join(" · ") }] });
   const actions: unknown[] = [];
   if (t.state === "routed" || t.state === "triaged") {
     if (fixes) actions.push(button("Fix it anyway", "fix_anyway", t.id));

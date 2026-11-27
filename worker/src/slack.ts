@@ -55,7 +55,8 @@ export function slackClient(token: string, fetcher: typeof fetch = fetch): Slack
   return {
     async call(method, args) {
       const body = new URLSearchParams();
-      // Nothing the bot posts unfurls: a ticket's Source message link would expand into the report.
+      // Posts and updates don't unfurl unless the call asks: only a ticket's post does, so its hidden
+      // source link shows the reporter's message as a preview card.
       const posts = method === "chat.postMessage" || method === "chat.update";
       const all = posts ? { unfurl_links: false, unfurl_media: false, ...args } : args;
       for (const [k, v] of Object.entries(all)) {

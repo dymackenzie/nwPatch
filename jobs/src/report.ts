@@ -15,6 +15,9 @@ type Triaged = {
 };
 type State = { paused: boolean; spent_today: number; per_day_usd: number };
 
+// A ticket's post unfurls its hidden source link into a preview of the reporter's message.
+const PREVIEW = { unfurl_links: true };
+
 // Where a new ticket starts. Only an auto, unpaused, in-budget site bug gets queued by itself.
 export function startState(kind: string, area: Area, s: State) {
   if (kind === "needs_info") return { state: "needs_info", note: null };
@@ -206,6 +209,7 @@ export async function report(dir: string) {
           update.thread_ts,
           "Thanks, that's enough to go on.",
           ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
+          PREVIEW,
         );
         // This post has the buttons now, so it's the one that changes when the ticket closes.
         await api(`/tickets/${update.id}`, { method: "PATCH", body: { post_ts: p.ts } });
@@ -249,12 +253,14 @@ export async function report(dir: string) {
           r.ts,
           fallback,
           ticketBlocks(ticket, extra, null, plan, area.risk !== "never"),
+          PREVIEW,
         )
       : await post(
           hotfix,
           null,
           fallback,
           ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
+          PREVIEW,
         );
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",

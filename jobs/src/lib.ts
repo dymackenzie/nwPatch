@@ -51,7 +51,8 @@ export async function apiText(path: string) {
   return res.text();
 }
 
-// Nothing the bot posts unfurls: a ticket's Source message link would expand into the whole report.
+// Posts and updates don't unfurl unless the call asks: only a ticket's post does, so its hidden
+// source link shows the reporter's message as a preview card.
 const QUIET = { unfurl_links: false, unfurl_media: false };
 
 export async function slack<T = Record<string, unknown>>(
@@ -126,12 +127,19 @@ export async function github<T = unknown>(
   return (res.status === 204 ? null : await res.json()) as T;
 }
 
-export const post = (channel: string, thread: string | null, text: string, blocks?: unknown[]) =>
+export const post = (
+  channel: string,
+  thread: string | null,
+  text: string,
+  blocks?: unknown[],
+  extra: Record<string, unknown> = {},
+) =>
   slack<{ ts: string }>("chat.postMessage", {
     channel,
     thread_ts: thread ?? undefined,
     text,
     blocks,
+    ...extra,
   });
 
 export async function react(channel: string, ts: string, name: string, on = true) {

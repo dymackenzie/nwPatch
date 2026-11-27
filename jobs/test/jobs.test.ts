@@ -201,8 +201,10 @@ describe("report", () => {
     expect(posts[0]?.blocks).toContain("&lt;!channel&gt; faq cut off");
     expect(posts[0]?.blocks).not.toContain("<!channel>");
     expect(posts[1]?.blocks).toContain("Design check unavailable");
-    // So the Source message link doesn't expand into the whole report.
-    expect(posts[0]).toMatchObject({ unfurl_links: "false", unfurl_media: "false" });
+    // The source link has no text, and unfurls into a preview of the report under the post.
+    expect(posts[0]?.blocks).toContain("faq cut off<https://slack.test/p|​>");
+    expect(posts[0]?.blocks).not.toContain("Source message");
+    expect(posts[0]).toMatchObject({ unfurl_links: "true", unfurl_media: "false" });
     expect(sent("POST", /reactions\.add/).map(slackArgs)[0]?.name).toBe("robot_face");
   });
 
@@ -318,6 +320,11 @@ describe("report", () => {
         .map(slackArgs)
         .map((a) => a.text),
     ).toEqual([expect.stringContaining("Reported again")]);
+    // Anything that isn't a ticket's post keeps unfurls off.
+    expect(sent("POST", /chat\.postMessage/).map(slackArgs)[0]).toMatchObject({
+      unfurl_links: "false",
+      unfurl_media: "false",
+    });
   });
 
   it("opens no second ticket when a resent answer finds its question already answered", async () => {

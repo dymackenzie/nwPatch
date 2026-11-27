@@ -230,11 +230,13 @@ async function settlePost(d: Deps, t: Ticket, outcome: string) {
             (r) => r.permalink ?? null,
             () => null,
           );
+  // Like the post itself, so the preview card stays (and no attachments, which would replace it).
   await d.slack.call("chat.update", {
     channel: t.channel,
     ts: t.post_ts,
     text: slackText(t.summary),
     blocks: ticketBlocks(t, [outcome], link),
+    unfurl_links: true,
   });
 }
 

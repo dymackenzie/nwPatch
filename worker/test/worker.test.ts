@@ -814,13 +814,17 @@ describe("done tickets", () => {
     const { press, updates, calls } = await setup();
     await press("not_a_bug");
     expect(updates()).toHaveLength(1);
-    expect(updates()[0]?.args).toMatchObject({ channel: HOTFIX, ts: "500.000" });
-    const blocks = JSON.stringify(updates()[0]?.args.blocks);
-    expect(blocks).toContain(
-      `Closed as not a bug by <@${LEAD}> · <https://slack.test/archives/${QA}/p50000|Source message>`,
+    const u = updates()[0]?.args as {
+      blocks: { type: string; text?: { text: string }; elements?: { text: string }[] }[];
+    };
+    // Unfurls stay on and no attachments go out, so the report's preview card stays.
+    expect(u).toMatchObject({ channel: HOTFIX, ts: "500.000", unfurl_links: true });
+    expect(u).not.toHaveProperty("attachments");
+    expect(u.blocks.map((b) => b.type)).toEqual(["section", "context"]);
+    expect(u.blocks[0]?.text?.text).toMatch(
+      new RegExp(`\n> faq title cut off<https://slack\\.test/archives/${QA}/p50000\\|​>$`),
     );
-    expect(blocks).toContain("faq title cut off");
-    expect(blocks).not.toContain('"actions"');
+    expect(u.blocks[1]?.elements?.[0]?.text).toBe(`Closed as not a bug by <@${LEAD}>`);
     const notes = calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text);
     expect(notes).toContain(`Closed as not a bug by <@${LEAD}>.`);
   });
@@ -868,7 +872,7 @@ describe("done tickets", () => {
 });
 
 describe("slack client", () => {
-  it("never unfurls what the bot posts or updates", async () => {
+  it("turns unfurls off on posts and updates unless the call asks for them", async () => {
     const sent: Record<string, string>[] = [];
     const client = slackClient("xoxb-test", async (_u, init) => {
       sent.push(Object.fromEntries(new URLSearchParams(String(init?.body))));
@@ -876,10 +880,12 @@ describe("slack client", () => {
     });
     await client.call("chat.postMessage", { channel: HOTFIX, text: "x" });
     await client.call("chat.update", { channel: HOTFIX, ts: "1.000", text: "x" });
+    await client.call("chat.update", { channel: HOTFIX, ts: "1.000", unfurl_links: true });
     await client.call("users.info", { user: LEAD });
     expect(sent.map((b) => [b.unfurl_links, b.unfurl_media])).toEqual([
       ["false", "false"],
       ["false", "false"],
+      ["true", "false"],
       [undefined, undefined],
     ]);
   });
