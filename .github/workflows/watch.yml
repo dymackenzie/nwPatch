@@ -62,6 +62,7 @@ jobs:
       # Browsers install inside the step, only when a screenshot is due.
       - name: Watch
         env:
+          HOTFIX_INSTALL_BROWSERS: "1"
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
           GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}

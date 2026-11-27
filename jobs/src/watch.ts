@@ -20,8 +20,8 @@ type Pr = {
 const PREVIEW_GRACE = 15 * 60_000;
 const DEPLOY_FAILED = "the deploy after the merge failed";
 
-// Browsers only get installed when a screenshot is actually due.
-let browsers = !process.env.CI;
+// Browsers only get installed when a screenshot is actually due, and only in the watch job.
+let browsers = !process.env.HOTFIX_INSTALL_BROWSERS;
 function ensureBrowsers() {
   if (browsers) return;
   execFileSync(
