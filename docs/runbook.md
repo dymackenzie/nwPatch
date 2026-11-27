@@ -12,7 +12,7 @@
 - GitHub App key: generate a new one, update `HOTFIX_APP_PRIVATE_KEY` (PEM) and the Worker's `GITHUB_APP_PRIVATE_KEY` (PKCS#8, see setup), then delete the old key on the App's page.
 - Figma: tokens last 90 days at most. Make a new one, update `FIGMA_TOKEN`, put the new date in `figma.token_expires`, commit and run `pnpm --filter @nwplus/hotfix-worker run deploy` so the reminder knows.
 
-- A lead's Claude plan token (setup step 12): each lead rotates their own after launch week. They run `claude setup-token` again, set the new one with `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<their id> --repo nwplus/hotfix-bot`, and revoke the old one in their Claude account settings.
+- A lead's Claude plan token (setup step 12): each lead rotates their own after launch week. They run `claude setup-token` again, set the new one with `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<their id> --repo nwplus/nwPatch`, and revoke the old one in their Claude account settings.
 
 ## Runs on a lead's plan
 

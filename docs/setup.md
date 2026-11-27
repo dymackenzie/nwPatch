@@ -37,11 +37,11 @@ Use `pnpm run deploy`, not `pnpm deploy`: the second is pnpm's own command. `wra
 
 Members can't create repos in the nwplus org, so an org owner does this.
 
-1. Create the public repo `nwplus/hotfix-bot`, with Mackenzie and a second maintainer as admins. Push this repo to it.
+1. Create the public repo `nwplus/nwPatch`, with Mackenzie and a second maintainer as admins. Push this repo to it.
 2. Create a GitHub App owned by the org (Settings, Developer settings, GitHub Apps):
    - Repository permissions: Contents read and write, Pull requests read and write, Issues read (needed to receive Issue comment events), Actions read, Metadata read.
    - Webhook: on, URL `https://<worker host>/github/webhooks`, a random secret. Events: Pull request, Issue comment, Workflow run.
-   - Install it on `nwplus/external-templates` and on `nwplus/hotfix-bot` (the Worker uses the second install to send `repository_dispatch`).
+   - Install it on `nwplus/external-templates` and on `nwplus/nwPatch` (the Worker uses the second install to send `repository_dispatch`).
 3. Generate a private key. The Worker needs it as PKCS#8: `openssl pkcs8 -topk8 -nocrypt -in app.pem -out app-pkcs8.pem`. Then:
 
 ```sh
@@ -87,7 +87,7 @@ pnpm --filter @nwplus/hotfix-worker run deploy
 
 ## 8. Repo secrets and variables
 
-In `nwplus/hotfix-bot`, Settings, Secrets and variables, Actions.
+In `nwplus/nwPatch`, Settings, Secrets and variables, Actions.
 
 Secrets: `ANTHROPIC_API_KEY` (the hotfix-bot-triage key), `SLACK_BOT_TOKEN`, `HOTFIX_API_SECRET`, `HOTFIX_APP_PRIVATE_KEY` (the original PEM), `FIGMA_TOKEN` if you have one, and `HOTFIX_PAT` only on the fallback.
 
@@ -128,9 +128,9 @@ Triage and the design check always use the club's triage workspace (step 2), sin
 ### Connect a lead's plan
 
 1. The lead runs `claude setup-token` on their own machine and keeps the token in their password manager. Nobody else needs to see it.
-2. A repo admin, in `nwplus/hotfix-bot`, Settings, Environments, New environment: `claude-plan-<their Slack member id>` (for example `claude-plan-U0123ABCDEF`). Under deployment branches, allow `main` only.
+2. A repo admin, in `nwplus/nwPatch`, Settings, Environments, New environment: `claude-plan-<their Slack member id>` (for example `claude-plan-U0123ABCDEF`). Under deployment branches, allow `main` only.
 3. The admin adds the lead's Slack id to `PLAN_OWNERS` under `[vars]` in `worker/wrangler.toml` (comma-separated), commits it, and runs `pnpm --filter @nwplus/hotfix-worker run deploy`. That list is the one place connected plans are set; an empty list turns the buttons off.
-4. The lead pastes their own token into that environment's `CLAUDE_CODE_OAUTH_TOKEN` secret, on the environment's settings page or with `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/hotfix-bot`, which prompts for it. GitHub can't show a secret once it's saved, so nobody can read it back, admins included.
+4. The lead pastes their own token into that environment's `CLAUDE_CODE_OAUTH_TOKEN` secret, on the environment's settings page or with `gh secret set CLAUDE_CODE_OAUTH_TOKEN --env claude-plan-<id> --repo nwplus/nwPatch`, which prompts for it. GitHub can't show a secret once it's saved, so nobody can read it back, admins included.
 5. They rotate it after launch week (`docs/runbook.md`).
 
 A lead who hasn't connected a plan and presses the button gets a short note pointing here. The environment is named only from the presser's id that `prepare` gets back from the Worker, after the id is checked against `^U[A-Z0-9]{8,12}$`; `prepare` refuses the run if the presser isn't in the list, since GitHub would otherwise create an empty environment for a name it doesn't know.
@@ -160,11 +160,11 @@ In the Console (an org admin): Settings, Workload identity, Connect workload, Gi
 1. Issuer: GitHub Actions (`https://token.actions.githubusercontent.com`) in discovery mode, so Anthropic fetches GitHub's signing keys itself.
 2. Service account: a new one for the bot, added as a member of the `hotfix-bot-triage` workspace.
 3. Federation rule, targeting that service account and the `hotfix-bot-triage` workspace, so its spend limit still applies:
-   - subject exactly `repo:nwplus/hotfix-bot:environment:anthropic-triage`, with no wildcard;
+   - subject exactly `repo:nwplus/nwPatch:environment:anthropic-triage`, with no wildcard;
    - the `ref` claim `refs/heads/main`;
    - events: allow `repository_dispatch`, since the wizard's default, "Only push", refuses every triage run (add `workflow_dispatch` too if you start triage by hand from the Actions tab);
    - the repository owner's numeric id (`repository_owner_id`): `7472155` for nwplus.
 
 Then set the repo variables `ANTHROPIC_FEDERATION_RULE_ID` (`fdrl_...`), `ANTHROPIC_ORGANIZATION_ID` (the org's UUID, on the Console's Organization page), `ANTHROPIC_SERVICE_ACCOUNT_ID` (`svac_...`) and `ANTHROPIC_WORKSPACE_ID` (`wrkspc_...`). Post a test report and check the rule's authentication history in the Console. Then delete `ANTHROPIC_API_KEY` from the repo secrets, and the key itself from the workspace.
 
-The fix agent isn't part of this: it keeps going through the Worker's proxy and the Worker's own key. The fix jobs mint OIDC tokens too, for the Worker's grant, but their subjects (`repo:nwplus/hotfix-bot:ref:refs/heads/main`, or a `claude-plan-` environment) don't match the rule. If the repo moves again, change the rule's subject and owner id to match.
+The fix agent isn't part of this: it keeps going through the Worker's proxy and the Worker's own key. The fix jobs mint OIDC tokens too, for the Worker's grant, but their subjects (`repo:nwplus/nwPatch:ref:refs/heads/main`, or a `claude-plan-` environment) don't match the rule. If the repo moves again, change the rule's subject and owner id to match.
