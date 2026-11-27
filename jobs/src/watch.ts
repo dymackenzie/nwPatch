@@ -126,7 +126,8 @@ export async function watch(ticketId: string, now = Date.now()) {
   }
 
   if (pr.state === "closed" && !pr.merged) {
-    if (t.state === "pr_open" && (await move(t, { state: "closed" }))) {
+    const outcome = "Closed: the PR was closed without merging";
+    if (t.state === "pr_open" && (await move(t, { state: "closed", outcome }))) {
       await say("The PR was closed without merging, so this ticket is closed.");
       await syncReactions(t.message_id);
     }

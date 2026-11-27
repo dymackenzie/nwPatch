@@ -12,7 +12,7 @@ import { basename, join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { baseBranch, siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { slackDecode } from "@nwplus/hotfix-targets/shared";
+import { planButton, slackDecode } from "@nwplus/hotfix-targets/shared";
 import { assertRunner } from "./adapters.ts";
 import { runAgent, transcriptPath } from "./agent.ts";
 import { readPng } from "./frame.ts";
@@ -32,7 +32,7 @@ import {
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
 import { assemblePrompt, type Followup, type PromptTicket } from "./prompt.ts";
-import { planButton, plansOn } from "./report.ts";
+import { plansOn } from "./report.ts";
 
 // A Slack user id, checked before it goes into an environment name.
 export const PLAN_OWNER_ID = /^U[A-Z0-9]{8,12}$/;

@@ -90,3 +90,59 @@ export const slackDecode = (s: string) =>
 // (<!channel>, <!subteam^..>, <@U..>) and link (<https://x|y>) into plain text. Add the bot's own links after.
 export const slackText = (s: string) =>
   s.replace(/—/g, "-").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const LABEL: Record<string, string> = {
+  "site-bug": "Site bug",
+  design: "Design",
+  content: "Content",
+  opinion: "Opinion",
+  needs_info: "Needs info",
+};
+
+const button = (text: string, action_id: string, value: string) => ({
+  type: "button",
+  text: { type: "plain_text", text },
+  action_id,
+  value,
+});
+
+// Runs on the presser's own plan; the Worker refuses anyone who hasn't connected one.
+export const planButton = (id: string) => button("Fix with my Claude plan", "fix_subscription", id);
+
+// A ticket's post: made by triage, and redrawn by the Worker once the ticket is done (its state then
+// has no buttons). extra lines are the bot's own text (already escaped where they quote anything).
+// plan: add the button a lead with a connected Claude plan presses to run the fix on it.
+// fixes: false for an area on risk never, which offers nothing that starts a fix.
+export function ticketBlocks(
+  t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
+  extra: string[],
+  link: string | null,
+  plan = false,
+  fixes = true,
+) {
+  const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
+    .filter(Boolean)
+    .join(" · ");
+  const blocks: unknown[] = [
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}`,
+      },
+    },
+  ];
+  const context = [...extra, link ? `<${link}|Source message>` : null].filter(Boolean);
+  if (context.length)
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: context.join(" · ") }] });
+  const actions: unknown[] = [];
+  if (t.state === "routed" || t.state === "triaged") {
+    if (fixes) actions.push(button("Fix it anyway", "fix_anyway", t.id));
+    actions.push(button("Not a bug", "not_a_bug", t.id));
+  }
+  if (t.state === "failed" && fixes) actions.push(button("Retry", "retry", t.id));
+  if (plan && fixes && ["routed", "triaged", "queued", "failed"].includes(t.state))
+    actions.push(planButton(t.id));
+  if (actions.length) blocks.push({ type: "actions", elements: actions });
+  return blocks;
+}

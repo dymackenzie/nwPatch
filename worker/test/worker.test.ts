@@ -4,7 +4,7 @@ import { createApp, drainQueue, tick } from "../src/app.ts";
 import { digestText } from "../src/digest.ts";
 import { GRANT_MS } from "../src/grants.ts";
 import worker from "../src/index.ts";
-import { verifySlack } from "../src/slack.ts";
+import { slackClient, verifySlack } from "../src/slack.ts";
 import { D1Store, type Ticket, today } from "../src/store.ts";
 import {
   api,
@@ -769,6 +769,119 @@ describe("controls", () => {
     );
     await settle();
     expect(dispatched.map((x) => x.payload.ticket_id)).toEqual([a.id, b.id]);
+  });
+});
+
+describe("done tickets", () => {
+  async function setup() {
+    const s = store();
+    const make = (message_id: string, post_ts: string, state: Ticket["state"]) =>
+      newTicket(s, {
+        ...base,
+        message_id,
+        state,
+        channel: HOTFIX,
+        thread_ts: post_ts,
+        post_ts,
+        section: "faq",
+        summary: "faq title cut off",
+      });
+    const t = await make(`${QA}-50.000`, "500.000", "routed");
+    const made = makeDeps(s);
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const press = async (action_id: string) => {
+      const p = {
+        type: "block_actions",
+        user: { id: LEAD },
+        channel: { id: HOTFIX },
+        message: { ts: "500.000" },
+        response_url: "https://hooks.slack.test/r",
+        actions: [{ action_id, value: t.id }],
+      };
+      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+      await made.settle();
+    };
+    const updates = () => made.calls.filter((c) => c.method === "chat.update");
+    return { s, t, app, make, press, replies, updates, ...made };
+  }
+
+  it("redraws the post when Not a bug closes it: no buttons, who closed it, the summary and source link kept", async () => {
+    const { press, updates, calls } = await setup();
+    await press("not_a_bug");
+    expect(updates()).toHaveLength(1);
+    expect(updates()[0]?.args).toMatchObject({ channel: HOTFIX, ts: "500.000" });
+    const blocks = JSON.stringify(updates()[0]?.args.blocks);
+    expect(blocks).toContain(
+      `Closed as not a bug by <@${LEAD}> · <https://slack.test/archives/${QA}/p50000|Source message>`,
+    );
+    expect(blocks).toContain("faq title cut off");
+    expect(blocks).not.toContain('"actions"');
+    const notes = calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.text);
+    expect(notes).toContain(`Closed as not a bug by <@${LEAD}>.`);
+  });
+
+  it("answers a press on a done ticket's old buttons instead of acting twice", async () => {
+    const { press, replies, updates, dispatched } = await setup();
+    await press("not_a_bug");
+    await press("not_a_bug");
+    await press("fix_anyway");
+    await press("fix_subscription");
+    expect(replies).toEqual(Array(3).fill("This ticket is already closed."));
+    expect(updates()).toHaveLength(1);
+    expect(dispatched).toEqual([]);
+  });
+
+  it("says who closed it, by reaction or from a QA reply, and Live once it's live", async () => {
+    const { app, make, updates, settle } = await setup();
+    const e = {
+      type: "reaction_added",
+      user: LEAD,
+      reaction: "white_check_mark",
+      item: { type: "message", channel: HOTFIX, ts: "500.000" },
+    };
+    await app.fetch(await slackRequest("/slack/events", event(e)));
+    await settle();
+    const fromQa = await make(`${QA}-60.000`, "600.000", "routed");
+    const merged = await make(`${QA}-70.000`, "700.000", "merged");
+    const patch = (id: string, body: object) =>
+      app.fetch(api(`/tickets/${id}`, { method: "PATCH", body: JSON.stringify(body) }));
+    await patch(fromQa.id, { state: "closed", outcome: `Closed by <@${MEMBER}>` });
+    await patch(merged.id, { state: "live" });
+    await settle();
+    const outcome = (ts: string) => {
+      const blocks = updates().find((u) => u.args.ts === ts)?.args.blocks as
+        | { type: string; elements?: { text: string }[] }[]
+        | undefined;
+      return blocks?.find((b) => b.type === "context")?.elements?.[0]?.text.split(" · ")[0];
+    };
+    expect([outcome("500.000"), outcome("600.000"), outcome("700.000")]).toEqual([
+      `Closed by <@${LEAD}>`,
+      `Closed by <@${MEMBER}>`,
+      "Live",
+    ]);
+  });
+});
+
+describe("slack client", () => {
+  it("never unfurls what the bot posts or updates", async () => {
+    const sent: Record<string, string>[] = [];
+    const client = slackClient("xoxb-test", async (_u, init) => {
+      sent.push(Object.fromEntries(new URLSearchParams(String(init?.body))));
+      return Response.json({ ok: true });
+    });
+    await client.call("chat.postMessage", { channel: HOTFIX, text: "x" });
+    await client.call("chat.update", { channel: HOTFIX, ts: "1.000", text: "x" });
+    await client.call("users.info", { user: LEAD });
+    expect(sent.map((b) => [b.unfurl_links, b.unfurl_media])).toEqual([
+      ["false", "false"],
+      ["false", "false"],
+      [undefined, undefined],
+    ]);
   });
 });
 

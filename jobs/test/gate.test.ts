@@ -2,12 +2,13 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ticketBlocks } from "@nwplus/hotfix-targets/shared";
 import { describe, expect, it } from "vitest";
 import { agentEnv } from "../src/agent.ts";
 import { shotPairs } from "../src/fix.ts";
 import { type Change, fileSha256, gate, inspect, mergeBase } from "../src/gate.ts";
 import { prBody, prText, prTitle } from "../src/publish.ts";
-import { imageRefs, startState, ticketBlocks } from "../src/report.ts";
+import { imageRefs, startState } from "../src/report.ts";
 
 const area = {
   paths: ["src/**", "public/**"],

@@ -4,12 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Area } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { slackText } from "@nwplus/hotfix-targets/shared";
+import { planButton, slackText } from "@nwplus/hotfix-targets/shared";
 import { z } from "zod";
 import type { Inputs } from "./fix.ts";
 import { CREDENTIAL, type GateResult, gate, inspect, mergeBase } from "./gate.ts";
 import { api, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
-import { planButton } from "./report.ts";
 
 // What the fix job hands over through the Worker. It comes from the VM the agent ran on, so it's
 // untrusted: validated here, gated again below, and its text filtered before it goes anywhere.

@@ -55,7 +55,10 @@ export function slackClient(token: string, fetcher: typeof fetch = fetch): Slack
   return {
     async call(method, args) {
       const body = new URLSearchParams();
-      for (const [k, v] of Object.entries(args)) {
+      // Nothing the bot posts unfurls: a ticket's Source message link would expand into the report.
+      const posts = method === "chat.postMessage" || method === "chat.update";
+      const all = posts ? { unfurl_links: false, unfurl_media: false, ...args } : args;
+      for (const [k, v] of Object.entries(all)) {
         if (v !== undefined) body.set(k, typeof v === "string" ? v : JSON.stringify(v));
       }
       const res = await fetcher(`https://slack.com/api/${method}`, {

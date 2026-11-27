@@ -51,12 +51,17 @@ export async function apiText(path: string) {
   return res.text();
 }
 
+// Nothing the bot posts unfurls: a ticket's Source message link would expand into the whole report.
+const QUIET = { unfurl_links: false, unfurl_media: false };
+
 export async function slack<T = Record<string, unknown>>(
   method: string,
   args: Record<string, unknown>,
 ) {
   const body = new URLSearchParams();
-  for (const [k, v] of Object.entries(args)) {
+  const all =
+    method === "chat.postMessage" || method === "chat.update" ? { ...QUIET, ...args } : args;
+  for (const [k, v] of Object.entries(all)) {
     if (v !== undefined) body.set(k, typeof v === "string" ? v : JSON.stringify(v));
   }
   const res = await fetch(`https://slack.com/api/${method}`, {

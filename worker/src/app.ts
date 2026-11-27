@@ -1,6 +1,12 @@
 import type { Target } from "@nwplus/hotfix-targets";
 import { fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
-import { canMove, isState, OPEN_STATES, slackText } from "@nwplus/hotfix-targets/shared";
+import {
+  canMove,
+  isState,
+  OPEN_STATES,
+  slackText,
+  ticketBlocks,
+} from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
 import { daily } from "./digest.ts";
 import type { Dispatch } from "./github.ts";
@@ -52,6 +58,9 @@ const HOLD_MS = 10 * 60_000;
 const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
 const NOT_MEMBER = "Sorry, nwPatch only takes requests from full members of this workspace.";
 const FIXES_OFF = "Fixes are off for this site right now.";
+// A press on a button left on the post of a ticket that's done.
+const alreadyDone = (t: Ticket) =>
+  `This ticket is already ${t.state === "live" ? "live" : "closed"}.`;
 
 const filesJson = (files: SlackFile[] = []) =>
   JSON.stringify(
@@ -206,9 +215,39 @@ async function tryFollowup(d: Deps, t: Ticket) {
 }
 
 // Everything that should happen when a ticket changes state, wherever the change came from.
-export async function afterChange(d: Deps, before: Ticket, after: Ticket) {
+// A done ticket's post keeps its summary and source link, loses its buttons, and says how it ended.
+async function settlePost(d: Deps, t: Ticket, outcome: string) {
+  if (!t.channel || !t.post_ts) return;
+  const i = t.message_id.indexOf("-");
+  const [channel, ts] = [t.message_id.slice(0, i), t.message_id.slice(i + 1)];
+  // A post in its source's own thread never had a link to it.
+  const link =
+    t.channel === channel && t.thread_ts === ts
+      ? null
+      : await d.slack
+          .call<{ permalink?: string }>("chat.getPermalink", { channel, message_ts: ts })
+          .then(
+            (r) => r.permalink ?? null,
+            () => null,
+          );
+  await d.slack.call("chat.update", {
+    channel: t.channel,
+    ts: t.post_ts,
+    text: slackText(t.summary),
+    blocks: ticketBlocks(t, [outcome], link),
+  });
+}
+
+// outcome: how a ticket that's leaving the open states ended, for its post ("Closed by @x").
+export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcome?: string) {
   if (before.state === after.state) return;
   const target = targetOf(d, after);
+  // A needs_info ticket's post is the bot's question, so it stays as it was.
+  const done = OPEN_STATES.includes(before.state) && !OPEN_STATES.includes(after.state);
+  if (done && before.state !== "needs_info")
+    await settlePost(d, after, outcome ?? (after.state === "live" ? "Live" : "Closed")).catch(
+      () => null,
+    );
   if (after.state === "failed") {
     const why = slackText(after.error ?? "the job failed");
     const off = !target || fixesOff(target, after.area);
@@ -241,9 +280,9 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket) {
   if (before.state === "running" && after.state === "pr_open") await tryFollowup(d, after);
 }
 
-async function move(d: Deps, t: Ticket, patch: TicketPatch) {
+async function move(d: Deps, t: Ticket, patch: TicketPatch, outcome?: string) {
   const after = await d.store.updateTicket(t.id, patch);
-  if (after) await afterChange(d, t, after);
+  if (after) await afterChange(d, t, after, outcome);
   return after;
 }
 
@@ -359,7 +398,12 @@ async function onReaction(d: Deps, e: ReactionEvent) {
     return;
   }
   const t = candidates[0] as Ticket;
-  await move(d, t, { state: to, claimed_by: to === "claimed" ? e.user : t.claimed_by });
+  await move(
+    d,
+    t,
+    { state: to, claimed_by: to === "claimed" ? e.user : t.claimed_by },
+    to === "closed" ? `Closed by <@${e.user}>` : undefined,
+  );
   await note(
     d,
     t,
@@ -453,6 +497,7 @@ async function onPlanButton(
   const t = await d.store.getTicket(id);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
+  if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   if (fixesOff(target, t.area)) return reply(FIXES_OFF);
   if (!d.planOwners.length) return reply("Fixing on a Claude plan is turned off.");
   // Only ever the presser's own plan: no pooling, and no fallback to anyone else's.
@@ -500,6 +545,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   const t = await d.store.getTicket(action.value);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
+  if (!OPEN_STATES.includes(t.state)) return reply(alreadyDone(t));
   const user = p.user.id;
   if (!isLead(target, user)) return reply("Only leads can do that.");
 
@@ -521,7 +567,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     return note(d, t, `<@${user}> is pushing the follow-up to the PR.`);
   }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {
-    await move(d, t, { state: "closed" });
+    await move(d, t, { state: "closed" }, `Closed as not a bug by <@${user}>`);
     return note(d, t, `Closed as not a bug by <@${user}>.`);
   }
 }
@@ -860,7 +906,9 @@ export function createApp(d: Deps) {
       return c.json({ error: `can't move ${t.state} to ${String(b.state)}`, ticket: t }, 409);
     }
     const after = await d.store.updateTicket(t.id, pick(b));
-    if (after) d.defer(afterChange(d, t, after));
+    // How a close or a go-live ended, for the ticket's post; not a stored field.
+    const outcome = typeof b.outcome === "string" ? b.outcome.slice(0, 200) : undefined;
+    if (after) d.defer(afterChange(d, t, after, outcome));
     return c.json(after);
   });
   api.get("/tickets/:id/result", async (c) => {

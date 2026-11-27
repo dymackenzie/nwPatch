@@ -50,6 +50,10 @@ export function fakeSlack(opts: { slowMs?: number } = {}) {
       }
       if (method === "conversations.replies" && args.channel === OUTSIDE)
         throw new Error("slack conversations.replies: not_in_channel");
+      if (method === "chat.getPermalink") {
+        const p = String(args.message_ts).replace(".", "");
+        return { permalink: `https://slack.test/archives/${args.channel}/p${p}` } as never;
+      }
       return { ok: true, ts: "1790000000.000100" } as never;
     },
   };

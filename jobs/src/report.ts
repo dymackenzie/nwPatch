@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { getTarget } from "@nwplus/hotfix-targets/load";
-import { slackText } from "@nwplus/hotfix-targets/shared";
+import { slackText, ticketBlocks } from "@nwplus/hotfix-targets/shared";
 import { api, post, react, readJson, slack, type Ticket } from "./lib.ts";
 import type { Loaded } from "./load.ts";
 import type { Item, OpenTicket } from "./triage.ts";
@@ -14,14 +14,6 @@ type Triaged = {
   cost: number;
 };
 type State = { paused: boolean; spent_today: number; per_day_usd: number };
-
-const LABEL: Record<string, string> = {
-  "site-bug": "Site bug",
-  design: "Design",
-  content: "Content",
-  opinion: "Opinion",
-  needs_info: "Needs info",
-};
 
 // Where a new ticket starts. Only an auto, unpaused, in-budget site bug gets queued by itself.
 export function startState(kind: string, area: Area, s: State) {
@@ -44,59 +36,12 @@ export function startState(kind: string, area: Area, s: State) {
   return { state: "queued", note: null };
 }
 
-const button = (text: string, action_id: string, value: string) => ({
-  type: "button",
-  text: { type: "plain_text", text },
-  action_id,
-  value,
-});
-
-// extra lines are the bot's own text (already escaped where they quote anything).
 // Whether any lead has connected a Claude plan (the Worker holds the list).
 // A failed check means no plan button, never a lost ticket post.
 export const plansOn = async () =>
   api<{ on: boolean } | null>("/plans")
     .then((r) => r?.on === true)
     .catch(() => false);
-
-// Runs on the presser's own plan; the Worker refuses anyone who hasn't connected one.
-export const planButton = (id: string) => button("Fix with my Claude plan", "fix_subscription", id);
-
-// plan: add the button a lead with a connected Claude plan presses to run the fix on it.
-// fixes: false for an area on risk never, which offers nothing that starts a fix.
-export function ticketBlocks(
-  t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
-  extra: string[],
-  link: string | null,
-  plan = false,
-  fixes = true,
-) {
-  const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
-    .filter(Boolean)
-    .join(" · ");
-  const blocks: unknown[] = [
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `*${LABEL[t.kind] ?? t.kind}* · ${slackText(where)} · \`${t.id}\`\n> ${slackText(t.summary)}`,
-      },
-    },
-  ];
-  const context = [...extra, link ? `<${link}|Source message>` : null].filter(Boolean);
-  if (context.length)
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: context.join(" · ") }] });
-  const actions: unknown[] = [];
-  if (t.state === "routed" || t.state === "triaged") {
-    if (fixes) actions.push(button("Fix it anyway", "fix_anyway", t.id));
-    actions.push(button("Not a bug", "not_a_bug", t.id));
-  }
-  if (t.state === "failed" && fixes) actions.push(button("Retry", "retry", t.id));
-  if (plan && fixes && ["routed", "triaged", "queued", "failed"].includes(t.state))
-    actions.push(planButton(t.id));
-  if (actions.length) blocks.push({ type: "actions", elements: actions });
-  return blocks;
-}
 
 function statusText(open: OpenTicket[], fixes: boolean) {
   if (!fixes)
@@ -143,7 +88,11 @@ export async function report(dir: string) {
     const to = a.action === "close" ? "closed" : "claimed";
     const moved = await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
-      body: { state: to, claimed_by: to === "claimed" ? r.user : undefined },
+      body: {
+        state: to,
+        claimed_by: to === "claimed" ? r.user : undefined,
+        outcome: to === "closed" ? `Closed by <@${r.user}>` : undefined,
+      },
     })
       .then(() => true)
       .catch(() => false);
@@ -251,13 +200,16 @@ export async function report(dir: string) {
         ...(start.state === update.state ? {} : { state: start.state }),
       };
       const ticket = await api<Ticket>(`/tickets/${update.id}`, { method: "PATCH", body });
-      if (update.channel && update.thread_ts)
-        await post(
+      if (update.channel && update.thread_ts) {
+        const p = await post(
           update.channel,
           update.thread_ts,
           "Thanks, that's enough to go on.",
           ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
         );
+        // This post has the buttons now, so it's the one that changes when the ticket closes.
+        await api(`/tickets/${update.id}`, { method: "PATCH", body: { post_ts: p.ts } });
+      }
       continue;
     }
 

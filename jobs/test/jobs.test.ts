@@ -201,6 +201,8 @@ describe("report", () => {
     expect(posts[0]?.blocks).toContain("&lt;!channel&gt; faq cut off");
     expect(posts[0]?.blocks).not.toContain("<!channel>");
     expect(posts[1]?.blocks).toContain("Design check unavailable");
+    // So the Source message link doesn't expand into the whole report.
+    expect(posts[0]).toMatchObject({ unfurl_links: "false", unfurl_media: "false" });
     expect(sent("POST", /reactions\.add/).map(slackArgs)[0]?.name).toBe("robot_face");
   });
 
@@ -240,6 +242,8 @@ describe("report", () => {
     await report(dir([item()], { ticket: "abc123" }));
     expect(sent("POST", /\/api\/tickets$/)).toEqual([]);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ state: "queued" });
+    // The answer's post carries the buttons, so it's the one redrawn when the ticket is done.
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[1]?.body).toEqual({ post_ts: "999.000" });
   });
 
   it("posts a single report from a later listed channel to the hotfix channel, not its own thread", async () => {
@@ -347,6 +351,11 @@ describe("report", () => {
         .map(slackArgs)
         .some((a) => String(a.text).includes("Closed")),
     ).toBe(false);
+    // Who closed it goes with the move, for the ticket's post.
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({
+      state: "closed",
+      outcome: "Closed by <@U0MEMBER01>",
+    });
   });
 });
 
