@@ -14,17 +14,22 @@ export const DESIGNER = "U0DESIGN01";
 export const OWNER = "U0OWNER001";
 export const OWNER2 = "U0OWNER002";
 
+// The shipped target, on auto whatever the file says for now, so the tests cover the fix path.
+// noFixes is the same target with every area on risk never (tickets only).
 export const target: Target = {
   ...(shipped[0] as Target),
   slack: { channels: [HOTFIX], leads: [LEAD] },
-  areas: (shipped[0] as Target).areas.map((a) =>
-    a.design
-      ? {
-          ...a,
-          design: { ...a.design, frame_pack: { ...a.design.frame_pack, uploaders: [DESIGNER] } },
-        }
-      : a,
-  ),
+  areas: (shipped[0] as Target).areas.map((a) => ({
+    ...a,
+    risk: "auto" as const,
+    ...(a.design && {
+      design: { ...a.design, frame_pack: { ...a.design.frame_pack, uploaders: [DESIGNER] } },
+    }),
+  })),
+};
+export const noFixes: Target = {
+  ...target,
+  areas: target.areas.map((a) => ({ ...a, risk: "never" as const })),
 };
 
 export const newTicket = async (s: Store, t: NewTicket) => (await s.createTicket(t)).ticket;

@@ -291,6 +291,27 @@ describe("job plumbing", () => {
     ).not.toContain("fix_subscription");
   });
 
+  it("offers only Not a bug when the area's fixes are off", () => {
+    const t = {
+      id: "abc123",
+      kind: "site-bug",
+      section: "faq",
+      device: "phone",
+      viewport: "393x852",
+      summary: "x",
+      state: "routed" as const,
+    };
+    const off = JSON.stringify(ticketBlocks(t, [], null, true, false));
+    expect(off).toContain("not_a_bug");
+    expect(off).not.toContain("fix_anyway");
+    expect(off).not.toContain("fix_subscription");
+    const failed = JSON.stringify(
+      ticketBlocks({ ...t, state: "failed" as const }, [], null, true, false),
+    );
+    expect(failed).not.toContain("retry");
+    expect(failed).not.toContain("fix_subscription");
+  });
+
   it("pairs before and after shots with the report's size first", () => {
     const pairs = shotPairs(
       [

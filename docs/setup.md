@@ -27,7 +27,7 @@ pnpm exec wrangler login
 pnpm exec wrangler d1 create hotfix-bot        # put the database_id in wrangler.toml
 pnpm run db:migrate
 pnpm exec wrangler secret put HOTFIX_API_SECRET   # a long random string; the same value goes in GitHub
-pnpm exec wrangler secret put ANTHROPIC_API_KEY   # the hotfix-bot-agent key
+pnpm exec wrangler secret put ANTHROPIC_API_KEY   # the hotfix-bot-agent key; skip while every area is risk: never (step 7)
 pnpm run deploy
 ```
 
@@ -77,6 +77,8 @@ pnpm exec wrangler secret put SLACK_BOT_TOKEN
 
 In `targets/nwhacks-2027.yaml`: the hotfix channel's id and the leads' member ids (`slack.channels`, `slack.leads`; include the directors), the content owner (`content.owner`), designers who may add frames (`frame_pack.uploaders`), and if you have a Figma token, the file key, the FINAL FOR DEV page's node id (`12-34` or `12:34`) and `token_expires`. Leave `pr_gate: none` for now (step 10).
 
+Tickets only: an area on `risk: never` offers and starts no fixes at all. Its posts have Not a bug but no Fix it anyway, Retry or plan button, those presses get "Fixes are off for this site right now.", and no fix or follow-up job runs for it, whatever the ticket's state. Claims, closes, triage and the design check work as usual. nwhacks-2027 starts this way for QA. With every area on `never`, the Worker needs no `ANTHROPIC_API_KEY` and the repo no `HOTFIX_PAT`: the key is only for the fix agent's calls, and only publish, the watcher and Push to the PR use the PAT. Publish and Push never run, and the watcher finds no PRs to check. Triage and the design check still need the repo's own `ANTHROPIC_API_KEY` (the triage key, step 8), and the Worker still needs the App or `GITHUB_DISPATCH_TOKEN` to start them. If `HOTFIX_APP_CLIENT_ID` is set, keep the App installed on external-templates, or the watcher's token step fails on every run. Put the area back on `auto` once the agent key is in the Worker.
+
 The first channel in `slack.channels` is the hotfix channel, where tickets go. Any later ones are extra intake channels, for example a dedicated #nwhacks-qa. Everything posted in a listed channel goes to the model, replies under ordinary posts included, so list only dedicated QA or hotfix channels, never a general organisers channel.
 
 Commit it, then redeploy the Worker so it has the new values (it bundles the targets when it deploys):
@@ -89,7 +91,7 @@ pnpm --filter @nwplus/hotfix-worker run deploy
 
 In `nwplus/nwPatch`, Settings, Secrets and variables, Actions.
 
-Secrets: `ANTHROPIC_API_KEY` (the hotfix-bot-triage key), `SLACK_BOT_TOKEN`, `HOTFIX_API_SECRET`, `HOTFIX_APP_PRIVATE_KEY` (the original PEM), `FIGMA_TOKEN` if you have one, and `HOTFIX_PAT` only on the fallback.
+Secrets: `ANTHROPIC_API_KEY` (the hotfix-bot-triage key), `SLACK_BOT_TOKEN`, `HOTFIX_API_SECRET`, `HOTFIX_APP_PRIVATE_KEY` (the original PEM), `FIGMA_TOKEN` if you have one, and `HOTFIX_PAT` only on the fallback (and not at all while every area is `risk: never`, step 7).
 
 Variables: `WORKER_URL` (`https://<worker host>`), `HOTFIX_APP_CLIENT_ID` and `HOTFIX_APP_SLUG` (both on the App's page; commits go out as `<slug>[bot]`), and `FIREBASE_DEV_WEB_CONFIG` (the seven `NEXT_PUBLIC_FIREBASE_*=...` lines for the dev project, one per line). It's a variable because the values ship in the staging site's JS anyway, and its name is the one the target file's `build.env` gives.
 

@@ -12,16 +12,23 @@ import { pushFollowup } from "../src/push.ts";
 import { report } from "../src/report.ts";
 import { watch } from "../src/watch.ts";
 
-// The real target file, except a test can give it extra channels.
-const channels = vi.hoisted(() => ({ list: null as string[] | null }));
+// The real target file, but on auto whatever it says for now (so these cover the fix path), unless
+// a test sets a risk. A test can also give it extra channels.
+const over = vi.hoisted(() => ({
+  channels: null as string[] | null,
+  risk: "auto" as "auto" | "ask" | "never",
+}));
 vi.mock("@nwplus/hotfix-targets/load", async (real) => {
   const mod = await real<typeof import("@nwplus/hotfix-targets/load")>();
+  const patch = (t: ReturnType<typeof mod.getTarget>) => ({
+    ...t,
+    slack: over.channels ? { ...t.slack, channels: over.channels } : t.slack,
+    areas: t.areas.map((a) => ({ ...a, risk: over.risk })),
+  });
   return {
     ...mod,
-    getTarget: (id: string) => {
-      const t = mod.getTarget(id);
-      return channels.list ? { ...t, slack: { ...t.slack, channels: channels.list } } : t;
-    },
+    getTarget: (id: string) => patch(mod.getTarget(id)),
+    loadTargets: (dir?: string) => mod.loadTargets(dir).map(patch),
   };
 });
 
@@ -236,7 +243,7 @@ describe("report", () => {
   });
 
   it("posts a single report from a later listed channel to the hotfix channel, not its own thread", async () => {
-    channels.list = ["C0HOTFIX", "C0QA"];
+    over.channels = ["C0HOTFIX", "C0QA"];
     try {
       on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
       on("POST", /\/api\/tickets$/, () => ({ ...ticket({ post_ts: null }), created: true }), 201);
@@ -250,7 +257,42 @@ describe("report", () => {
         channel: "C0HOTFIX",
       });
     } finally {
-      channels.list = null;
+      over.channels = null;
+    }
+  });
+
+  it("offers nothing that starts a fix, and promises none, when the site's fixes are off", async () => {
+    over.risk = "never";
+    try {
+      on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+      on("GET", /\/api\/plans$/, () => ({ on: true }));
+      on(
+        "POST",
+        /\/api\/tickets$/,
+        (c) => ({
+          ...ticket({ state: (c.body as { state: string }).state, post_ts: null }),
+          created: true,
+        }),
+        201,
+      );
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+      on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+      const d = dir([item()]);
+      const triaged = { items: [item()], actions: [], status_question: true, cost: 0 };
+      writeFileSync(join(d, "items.json"), JSON.stringify(triaged));
+      await report(d);
+      expect(sent("POST", /\/api\/tickets$/)[0]?.body).toMatchObject({ state: "routed" });
+      const posts = sent("POST", /chat\.postMessage/).map(slackArgs);
+      const blocks = String(posts.find((a) => a.blocks)?.blocks);
+      expect(blocks).toContain("not_a_bug");
+      expect(blocks).not.toContain("fix_anyway");
+      expect(blocks).not.toContain("fix_subscription");
+      expect(blocks).toContain("Fixes are off for this site right now");
+      expect(posts.map((a) => String(a.text))).toContainEqual(
+        expect.stringContaining("all with the leads"),
+      );
+    } finally {
+      over.risk = "auto";
     }
   });
 
@@ -317,6 +359,20 @@ describe("prepare", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
       { state: "failed", error: "the bot is paused" },
     ]);
+  });
+
+  it("starts nothing for a site whose fixes are off, even forced, and sends a queued ticket back to the leads", async () => {
+    over.risk = "never";
+    try {
+      on("GET", /\/api\/tickets\/abc123$/, () => ticket({ force: 1 }));
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "routed" }));
+      expect(await prepare("abc123")).toBeNull();
+      expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+        { state: "routed" },
+      ]);
+    } finally {
+      over.risk = "auto";
+    }
   });
 
   it("fails a ticket that already has a PR, with its link, instead of returning quietly", async () => {

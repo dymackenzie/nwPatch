@@ -1,5 +1,5 @@
 import type { Target } from "@nwplus/hotfix-targets";
-import { isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
+import { fixesOff, isLead, targetForChannel } from "@nwplus/hotfix-targets/helpers";
 import { canMove, isState, OPEN_STATES, slackText } from "@nwplus/hotfix-targets/shared";
 import { Hono } from "hono";
 import { daily } from "./digest.ts";
@@ -51,6 +51,7 @@ const FOLLOWUP_GAP_MS = 10 * 60_000;
 const HOLD_MS = 10 * 60_000;
 const FIGMA_LINK = /https:\/\/(?:www\.)?figma\.com\/(?:design|file|proto|board)\//;
 const NOT_MEMBER = "Sorry, nwPatch only takes requests from full members of this workspace.";
+const FIXES_OFF = "Fixes are off for this site right now.";
 
 const filesJson = (files: SlackFile[] = []) =>
   JSON.stringify(
@@ -153,9 +154,14 @@ export async function drainQueue(d: Deps, target: Target) {
   let branches = open.filter(
     (t) => t.branch && ["running", "pr_open", "merged"].includes(t.state),
   ).length;
-  // Subscription tickets never start from here: only the owner's own press dispatches those.
+  // Subscription tickets never start from here: only the owner's own press dispatches those. Nor
+  // does anything in an area whose fixes are off.
   for (const t of open.filter(
-    (x) => x.state === "queued" && !x.dispatched_at && x.auth !== "subscription",
+    (x) =>
+      x.state === "queued" &&
+      !x.dispatched_at &&
+      x.auth !== "subscription" &&
+      !fixesOff(target, x.area),
   )) {
     if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
     // The API path can't run: with a plan owner set, the ticket waits with their button instead.
@@ -181,7 +187,7 @@ export async function drainQueue(d: Deps, target: Target) {
 async function tryFollowup(d: Deps, t: Ticket) {
   const pending = await d.store.getSetting(`followup_pending:${t.id}`);
   const target = targetOf(d, t);
-  if (!pending || !target || t.state !== "pr_open") return null;
+  if (!pending || !target || t.state !== "pr_open" || fixesOff(target, t.area)) return null;
   // A fix made on a Claude plan only follows up on a connected lead's own press.
   if (t.auth === "subscription") return "plan";
   const { paused, over } = await budgetState(d, target);
@@ -205,21 +211,26 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket) {
   const target = targetOf(d, after);
   if (after.state === "failed") {
     const why = slackText(after.error ?? "the job failed");
-    const plan = d.planOwners.length ? planBlocks("", after.id, "fix")[1] : null;
+    const off = !target || fixesOff(target, after.area);
+    const plan = d.planOwners.length && !off ? planBlocks("", after.id, "fix")[1] : null;
     await note(d, after, `This one stopped: ${why}.`, [
       { type: "section", text: { type: "mrkdwn", text: `This one stopped: ${why}.` } },
       ...(plan ? [plan] : []),
-      {
-        type: "actions",
-        elements: [
-          {
-            type: "button",
-            text: { type: "plain_text", text: "Retry" },
-            action_id: "retry",
-            value: after.id,
-          },
-        ],
-      },
+      ...(off
+        ? []
+        : [
+            {
+              type: "actions",
+              elements: [
+                {
+                  type: "button",
+                  text: { type: "plain_text", text: "Retry" },
+                  action_id: "retry",
+                  value: after.id,
+                },
+              ],
+            },
+          ]),
     ]);
   }
   // The watcher closes the bot's PR with a comment.
@@ -259,7 +270,10 @@ async function onTicketThread(d: Deps, e: MessageEvent, tickets: Ticket[]) {
     );
   }
 
-  const open = tickets.find((x) => x.state === "pr_open" || x.state === "running");
+  // With fixes off there's no follow-up; an answer to a question still goes back through triage.
+  const open = tickets.find(
+    (x) => (x.state === "pr_open" || x.state === "running") && !fixesOff(target, x.area),
+  );
   if (open) {
     const source = await d.store.getMessage(open.message_id);
     if (!lead && user !== source?.user && user !== open.claimed_by) return;
@@ -435,15 +449,16 @@ async function onPlanButton(
   action: { action_id: string; value: string },
   reply: (text: string) => Promise<unknown>,
 ) {
+  const [id = "", ts] = action.value.split("|");
+  const t = await d.store.getTicket(id);
+  const target = t && targetOf(d, t);
+  if (!t || !target) return reply("That ticket is gone.");
+  if (fixesOff(target, t.area)) return reply(FIXES_OFF);
   if (!d.planOwners.length) return reply("Fixing on a Claude plan is turned off.");
   // Only ever the presser's own plan: no pooling, and no fallback to anyone else's.
   if (!d.planOwners.includes(p.user.id)) {
     return reply(`Connect your Claude plan first: <${d.planDocs}|how to connect it>.`);
   }
-  const [id = "", ts] = action.value.split("|");
-  const t = await d.store.getTicket(id);
-  const target = t && targetOf(d, t);
-  if (!t || !target) return reply("That ticket is gone.");
   // Plan runs share the target's limit of 3 fix jobs at once with API runs.
   const open = await d.store.listTickets({ target: target.id, open: true });
   if (
@@ -489,6 +504,7 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   if (!isLead(target, user)) return reply("Only leads can do that.");
 
   if (action.action_id === "fix_anyway" || action.action_id === "retry") {
+    if (fixesOff(target, t.area)) return reply(FIXES_OFF);
     if (!canMove(t.state, "queued"))
       return reply(`This ticket is ${t.state}, so there's nothing to start.`);
     await note(d, t, `<@${user}> started a fix. A job is on its way.`);
@@ -521,7 +537,7 @@ async function status(d: Deps, targets: Target[]) {
       .map(([s, n]) => `${n} ${s}`)
       .join(", ");
     lines.push(
-      `*${slackText(t.name)}* (${t.phase}${paused ? ", paused" : ""}): ${counts || "no open tickets"}. Spent today: $${spent.toFixed(2)} of $${t.budgets.per_day_usd}.`,
+      `*${slackText(t.name)}* (${t.phase}${paused ? ", paused" : ""}${t.areas.every((a) => a.risk === "never") ? ", fixes off" : ""}): ${counts || "no open tickets"}. Spent today: $${spent.toFixed(2)} of $${t.budgets.per_day_usd}.`,
     );
     for (const x of open.slice(-10)) {
       lines.push(
@@ -563,8 +579,9 @@ async function resume(d: Deps, target: Target) {
   const open = await d.store.listTickets({ target: target.id, open: true });
   for (const t of open) {
     const parked =
-      (t.state === "triaged" && t.kind === "site-bug") ||
-      (t.state === "failed" && /paused|budget/.test(t.error ?? ""));
+      !fixesOff(target, t.area) &&
+      ((t.state === "triaged" && t.kind === "site-bug") ||
+        (t.state === "failed" && /paused|budget/.test(t.error ?? "")));
     if (parked) await d.store.updateTicket(t.id, { state: "queued" });
   }
   await drainQueue(d, target);

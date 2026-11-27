@@ -28,7 +28,10 @@ export function startState(kind: string, area: Area, s: State) {
   if (kind === "needs_info") return { state: "needs_info", note: null };
   if (kind !== "site-bug") return { state: "routed", note: null };
   if (area.risk === "never")
-    return { state: "routed", note: "This area is set to never, so no job will start." };
+    return {
+      state: "routed",
+      note: "Fixes are off for this site right now, so this one stays with the leads.",
+    };
   if (area.risk === "ask")
     return { state: "routed", note: "This area waits for a lead before starting a job." };
   if (s.paused)
@@ -60,11 +63,13 @@ export const plansOn = async () =>
 export const planButton = (id: string) => button("Fix with my Claude plan", "fix_subscription", id);
 
 // plan: add the button a lead with a connected Claude plan presses to run the fix on it.
+// fixes: false for an area on risk never, which offers nothing that starts a fix.
 export function ticketBlocks(
   t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
   extra: string[],
   link: string | null,
   plan = false,
+  fixes = true,
 ) {
   const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
     .filter(Boolean)
@@ -82,19 +87,20 @@ export function ticketBlocks(
   if (context.length)
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: context.join(" · ") }] });
   const actions: unknown[] = [];
-  if (t.state === "routed" || t.state === "triaged")
-    actions.push(
-      button("Fix it anyway", "fix_anyway", t.id),
-      button("Not a bug", "not_a_bug", t.id),
-    );
-  if (t.state === "failed") actions.push(button("Retry", "retry", t.id));
-  if (plan && ["routed", "triaged", "queued", "failed"].includes(t.state))
+  if (t.state === "routed" || t.state === "triaged") {
+    if (fixes) actions.push(button("Fix it anyway", "fix_anyway", t.id));
+    actions.push(button("Not a bug", "not_a_bug", t.id));
+  }
+  if (t.state === "failed" && fixes) actions.push(button("Retry", "retry", t.id));
+  if (plan && fixes && ["routed", "triaged", "queued", "failed"].includes(t.state))
     actions.push(planButton(t.id));
   if (actions.length) blocks.push({ type: "actions", elements: actions });
   return blocks;
 }
 
-function statusText(open: OpenTicket[]) {
+function statusText(open: OpenTicket[], fixes: boolean) {
+  if (!fixes)
+    return `Right now: ${open.length} open, all with the leads. Fixes are off for this site right now, so each one is fixed by hand.`;
   const n = (s: string[]) => open.filter((t) => s.includes(t.state)).length;
   return `Right now: ${n(["pr_open"])} with a fix ready for review, ${n(["merged"])} merged and waiting on the deploy, ${n(["queued", "running", "triaged"])} being worked on, ${n(["routed", "needs_info", "claimed", "failed"])} with a person. Fixes go up once they're reviewed and merged.`;
 }
@@ -152,7 +158,15 @@ export async function report(dir: string) {
     }
   }
 
-  if (t.status_question) await post(r.channel, thread, statusText(open));
+  if (t.status_question)
+    await post(
+      r.channel,
+      thread,
+      statusText(
+        open,
+        target.areas.some((a) => a.risk !== "never"),
+      ),
+    );
 
   const state = await api<State>(`/state/${target.id}`);
   const hotfix = target.slack.channels[0] as string;
@@ -242,7 +256,7 @@ export async function report(dir: string) {
           update.channel,
           update.thread_ts,
           "Thanks, that's enough to go on.",
-          ticketBlocks(ticket, extra, link, plan),
+          ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
         );
       continue;
     }
@@ -278,8 +292,18 @@ export async function report(dir: string) {
     const single = topLevelHere && reportable.length === 1;
     const fallback = slackText(ticket.summary);
     const posted = single
-      ? await post(r.channel, r.ts, fallback, ticketBlocks(ticket, extra, null, plan))
-      : await post(hotfix, null, fallback, ticketBlocks(ticket, extra, link, plan));
+      ? await post(
+          r.channel,
+          r.ts,
+          fallback,
+          ticketBlocks(ticket, extra, null, plan, area.risk !== "never"),
+        )
+      : await post(
+          hotfix,
+          null,
+          fallback,
+          ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
+        );
     await api(`/tickets/${ticket.id}`, {
       method: "PATCH",
       body: single

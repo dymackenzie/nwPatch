@@ -136,12 +136,14 @@ async function recheck(ticketId: string, fileId: string) {
   const say = (text: string) =>
     t.channel && t.thread_ts ? post(t.channel, t.thread_ts, text) : null;
   if (r.kind === "site-bug") {
+    // With fixes off (risk never) it stays with the leads, now as a bug.
+    const off = area.risk === "never";
     await api(`/tickets/${t.id}`, {
       method: "PATCH",
-      body: { kind: "site-bug", state: "queued", needs_art: 0 },
+      body: { kind: "site-bug", needs_art: 0, ...(off ? {} : { state: "queued" }) },
     });
     await say(
-      `Checked against that frame: ${slackText(r.reason)} So it's a bug, and a fix is queued with the frame as its reference.`,
+      `Checked against that frame: ${slackText(r.reason)} So it's a bug${off ? ". Fixes are off for this site right now, so it stays with the leads." : ", and a fix is queued with the frame as its reference."}`,
     );
   } else {
     if (r.needs_art) await api(`/tickets/${t.id}`, { method: "PATCH", body: { needs_art: 1 } });

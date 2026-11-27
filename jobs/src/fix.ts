@@ -198,6 +198,13 @@ async function prepareRun(
   assertRunner(target);
   const area = target.areas.find((a) => a.id === ticket.area) ?? (target.areas[0] as Area);
   const mode = followupTs ? "followup" : "fix";
+  // Fixes are off here (risk never): nothing runs, whatever the force flag or press, and a ticket
+  // that got queued anyway goes back to the leads.
+  if (area.risk === "never") {
+    if (mode === "fix" && ticket.state === "queued")
+      await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
+    return null;
+  }
   const fail = (error: string) =>
     api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "failed", error } });
   // Whose plan: only ever the presser, as the Worker confirms from the unused press it holds.

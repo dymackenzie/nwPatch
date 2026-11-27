@@ -18,6 +18,7 @@ import {
   MEMBER,
   makeDeps,
   newTicket,
+  noFixes,
   OUTSIDE,
   OWNER,
   OWNER2,
@@ -768,6 +769,108 @@ describe("controls", () => {
     );
     await settle();
     expect(dispatched.map((x) => x.payload.ticket_id)).toEqual([a.id, b.id]);
+  });
+});
+
+describe("fixes off (risk never)", () => {
+  const OFF = "Fixes are off for this site right now.";
+  async function setup(state: Ticket["state"], over: Partial<Ticket> = {}) {
+    const s = store();
+    await message(s, `${QA}-50.000`, MEMBER);
+    let t = await newTicket(s, {
+      ...base,
+      message_id: `${QA}-50.000`,
+      state: "queued",
+      channel: HOTFIX,
+      thread_ts: "900.000",
+      ...over,
+    });
+    if (state !== "queued") t = (await s.updateTicket(t.id, { state })) as Ticket;
+    const made = makeDeps(s);
+    made.deps.targets = [noFixes];
+    made.deps.planOwners = [LEAD];
+    const replies: string[] = [];
+    made.deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(made.deps);
+    const press = async (action_id: string, value = t.id) => {
+      const p = {
+        type: "block_actions",
+        user: { id: LEAD },
+        channel: { id: HOTFIX },
+        message: { ts: "1" },
+        response_url: "https://hooks.slack.test/r",
+        actions: [{ action_id, value }],
+      };
+      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+      await made.settle();
+    };
+    const say = async (ts: string, thread_ts: string) => {
+      const e = { type: "message", channel: HOTFIX, ts, thread_ts, user: MEMBER, text: "x" };
+      await app.fetch(await slackRequest("/slack/events", event(e)));
+      await made.settle();
+    };
+    return { s, t, app, press, say, replies, ...made };
+  }
+
+  it("refuses Fix it anyway, Retry and plan presses with a note", async () => {
+    const routed = await setup("routed");
+    await routed.press("fix_anyway");
+    await routed.press("fix_subscription");
+    expect(routed.replies).toEqual([OFF, OFF]);
+    expect((await routed.s.getTicket(routed.t.id))?.state).toBe("routed");
+    const failed = await setup("failed");
+    await failed.press("retry");
+    await failed.press("followup_subscription", `${failed.t.id}|901.000`);
+    expect(failed.replies).toEqual([OFF, OFF]);
+    expect([...routed.dispatched, ...failed.dispatched]).toEqual([]);
+  });
+
+  it("never dispatches a fix or follow-up: not from the queue, the cron or a reply", async () => {
+    const { s, deps, dispatched, say } = await setup("queued", { force: 1 });
+    await drainQueue(deps, noFixes);
+    await tick(deps);
+    expect(dispatched).toEqual([]);
+    // A reply under an open fix starts no follow-up; an answer to a question still goes to triage.
+    await newTicket(s, {
+      ...base,
+      message_id: `${QA}-50.000`,
+      state: "pr_open",
+      channel: HOTFIX,
+      thread_ts: "910.000",
+    });
+    await newTicket(s, {
+      ...base,
+      message_id: `${QA}-60.000`,
+      state: "needs_info",
+      channel: HOTFIX,
+      thread_ts: "920.000",
+    });
+    await say("911.000", "910.000");
+    await say("921.000", "920.000");
+    expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${HOTFIX}-921.000` } }]);
+  });
+
+  it("promises no fix in the digest or the status line", async () => {
+    const { s, app } = await setup("routed");
+    const op = await newTicket(s, {
+      ...base,
+      kind: "opinion",
+      message_id: "m",
+      state: "routed",
+      summary: "sticky navbar",
+    });
+    expect(digestText(noFixes, [op])?.text).not.toContain("Fix it anyway");
+    expect(digestText(target, [op])?.text).toContain("Fix it anyway");
+    const res = await app.fetch(
+      await slackRequest(
+        "/slack/commands",
+        new URLSearchParams({ text: "status", user_id: LEAD, channel_id: HOTFIX }).toString(),
+      ),
+    );
+    expect(((await res.json()) as { text: string }).text).toContain(", fixes off)");
   });
 });
 

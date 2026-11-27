@@ -26,8 +26,12 @@ export function digestText(target: Target, tickets: Ticket[]) {
   if (!opinions.length && !art.length && !open.length) return null;
 
   const parts = [`*${slackText(target.name)} digest*`];
-  if (opinions.length)
-    parts.push(`Design calls for leads (each post has Fix it anyway):\n${bySection(opinions)}`);
+  if (opinions.length) {
+    const anyway = target.areas.some((a) => a.risk !== "never")
+      ? " (each post has Fix it anyway)"
+      : "";
+    parts.push(`Design calls for leads${anyway}:\n${bySection(opinions)}`);
+  }
   if (art.length) parts.push(`Needs art from the designers:\n${bySection(art)}`);
   if (open.length) {
     parts.push(
