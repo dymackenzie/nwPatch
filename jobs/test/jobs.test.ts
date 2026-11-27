@@ -267,6 +267,34 @@ describe("report", () => {
     }
   });
 
+  it("posts only Not a bug and the plan button when fixes run on a lead's plan alone", async () => {
+    // As for QA: risk ask, a connected plan, and no key in the Worker.
+    over.risk = "ask";
+    try {
+      on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+      on("GET", /\/api\/plans$/, () => ({ on: true, api: false }));
+      on(
+        "POST",
+        /\/api\/tickets$/,
+        (c) => ({
+          ...ticket({ state: (c.body as { state: string }).state, post_ts: null }),
+          created: true,
+        }),
+        201,
+      );
+      on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+      on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+      await report(dir([item()]));
+      const blocks = JSON.parse(
+        String(sent("POST", /chat\.postMessage/).map(slackArgs)[0]?.blocks),
+      ) as { type: string; elements?: { action_id: string }[] }[];
+      const actions = blocks.find((b) => b.type === "actions")?.elements ?? [];
+      expect(actions.map((e) => e.action_id)).toEqual(["not_a_bug", "fix_subscription"]);
+    } finally {
+      over.risk = "auto";
+    }
+  });
+
   it("offers nothing that starts a fix, and promises none, when the site's fixes are off", async () => {
     over.risk = "never";
     try {
@@ -769,6 +797,26 @@ describe("publish", () => {
     );
     expect(msg?.blocks).toContain("fix_subscription");
     expect(msg?.blocks).toContain("fix_anyway");
+  });
+
+  it("leaves Fix it anyway off the usage-limit post when the Worker holds no key", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({
+        state: "running",
+        branch: "hotfix/x-abc123",
+        inputs,
+        auth: "subscription",
+        plan_owner: "U0OWNER002",
+      }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => limited(null));
+    on("GET", /\/api\/plans$/, () => ({ on: true, api: false }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("POST", /users\.info/, () => ({ ok: true, user: { real_name: "Sam" } }));
+    await publish("abc123", checkout());
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.blocks).toContain("fix_subscription");
+    expect(msg?.blocks).not.toContain("fix_anyway");
   });
 
   it("puts a follow-up back on its PR with the follow-up button, and quotes the reset words escaped", async () => {

@@ -113,12 +113,14 @@ export const planButton = (id: string) => button("Fix with my Claude plan", "fix
 // has no buttons). extra lines are the bot's own text (already escaped where they quote anything).
 // plan: add the button a lead with a connected Claude plan presses to run the fix on it.
 // fixes: false for an area on risk never, which offers nothing that starts a fix.
+// api: false when the Worker holds no agent key, so Fix it anyway and Retry (API runs) can't run.
 export function ticketBlocks(
   t: Pick<Ticket, "id" | "kind" | "section" | "device" | "viewport" | "summary" | "state">,
   extra: string[],
   link: string | null,
   plan = false,
   fixes = true,
+  api = true,
 ) {
   const where = [t.section, t.device && t.device !== "unknown" ? t.device : null, t.viewport]
     .filter(Boolean)
@@ -139,10 +141,10 @@ export function ticketBlocks(
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: extra.join(" · ") }] });
   const actions: unknown[] = [];
   if (t.state === "routed" || t.state === "triaged") {
-    if (fixes) actions.push(button("Fix it anyway", "fix_anyway", t.id));
+    if (fixes && api) actions.push(button("Fix it anyway", "fix_anyway", t.id));
     actions.push(button("Not a bug", "not_a_bug", t.id));
   }
-  if (t.state === "failed" && fixes) actions.push(button("Retry", "retry", t.id));
+  if (t.state === "failed" && fixes && api) actions.push(button("Retry", "retry", t.id));
   if (plan && fixes && ["routed", "triaged", "queued", "failed"].includes(t.state))
     actions.push(planButton(t.id));
   if (actions.length) blocks.push({ type: "actions", elements: actions });

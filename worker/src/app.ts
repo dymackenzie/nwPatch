@@ -177,17 +177,18 @@ export async function drainQueue(d: Deps, target: Target) {
       x.auth !== "subscription" &&
       !fixesOff(target, x.area),
   )) {
-    if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
     // The API path can't run: with a plan owner set, the ticket waits with their button instead.
+    // That takes no run slot, so it happens before the limits below.
     const noApi = !d.secrets.anthropic || (over && !t.force);
     if (noApi && d.planOwners.length) {
-      const why = d.secrets.anthropic
-        ? "Today's budget is used up"
-        : "The bot has no API key right now";
+      const text = d.secrets.anthropic
+        ? "Today's budget is used up, so this waits for a person."
+        : "Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.";
       await d.store.updateTicket(t.id, { state: "routed" });
-      await note(d, t, why, planBlocks(`${why}, so this waits for a person.`, t.id, "fix"));
+      await note(d, t, text, planBlocks(text, t.id, "fix"));
       continue;
     }
+    if (active >= MAX_RUNNING || branches >= MAX_BRANCHES) break;
     if (!t.force && (paused || over)) continue;
     await d.dispatch("fix", { ticket_id: t.id, target: target.id });
     await d.store.updateTicket(t.id, { dispatched_at: new Date().toISOString() });
@@ -262,7 +263,8 @@ export async function afterChange(d: Deps, before: Ticket, after: Ticket, outcom
     await note(d, after, `This one stopped: ${why}.`, [
       { type: "section", text: { type: "mrkdwn", text: `This one stopped: ${why}.` } },
       ...(plan ? [plan] : []),
-      ...(off
+      // Retry runs on the API, so it needs the Worker's key.
+      ...(off || !d.secrets.anthropic
         ? []
         : [
             {
@@ -560,7 +562,8 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     if (fixesOff(target, t.area)) return reply(FIXES_OFF);
     if (!canMove(t.state, "queued"))
       return reply(`This ticket is ${t.state}, so there's nothing to start.`);
-    await note(d, t, `<@${user}> started a fix. A job is on its way.`);
+    // With no key the queue sends it back to the plan button, with its own note.
+    if (d.secrets.anthropic) await note(d, t, `<@${user}> started a fix. A job is on its way.`);
     // A lead's Fix it anyway or Retry always runs on the API, even for a ticket the owner ran before.
     await d.store.setAuth(t.id, "api");
     await move(d, t, { state: "queued", force: action.action_id === "fix_anyway" ? 1 : t.force });
@@ -945,8 +948,9 @@ export function createApp(d: Deps) {
     return c.json({ owner });
   });
 
-  // Whether the plan buttons are on, for the jobs that post tickets.
-  api.get("/plans", (c) => c.json({ on: d.planOwners.length > 0 }));
+  // For the jobs that post tickets: whether the plan buttons are on, and whether the Worker holds
+  // the agent's key (api), which Fix it anyway and Retry run on.
+  api.get("/plans", (c) => c.json({ on: d.planOwners.length > 0, api: !!d.secrets.anthropic }));
 
   api.get("/state/:target", async (c) => {
     const id = c.req.param("target");

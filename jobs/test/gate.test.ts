@@ -313,6 +313,27 @@ describe("job plumbing", () => {
     expect(failed).not.toContain("fix_subscription");
   });
 
+  it("leaves out Fix it anyway and Retry without the Worker's key, and keeps Not a bug and the plan button", () => {
+    const t = {
+      id: "abc123",
+      kind: "site-bug",
+      section: "faq",
+      device: "phone",
+      viewport: "393x852",
+      summary: "x",
+      state: "routed" as const,
+    };
+    const routed = JSON.stringify(ticketBlocks(t, [], null, true, true, false));
+    expect(routed).toContain("not_a_bug");
+    expect(routed).toContain("fix_subscription");
+    expect(routed).not.toContain("fix_anyway");
+    const failed = JSON.stringify(
+      ticketBlocks({ ...t, state: "failed" as const }, [], null, true, true, false),
+    );
+    expect(failed).toContain("fix_subscription");
+    expect(failed).not.toContain("retry");
+  });
+
   it("pairs before and after shots with the report's size first", () => {
     const pairs = shotPairs(
       [

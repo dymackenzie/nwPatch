@@ -1006,8 +1006,10 @@ describe("fixes off (risk never)", () => {
       state: "routed",
       summary: "sticky navbar",
     });
-    expect(digestText(noFixes, [op])?.text).not.toContain("Fix it anyway");
-    expect(digestText(target, [op])?.text).toContain("Fix it anyway");
+    expect(digestText(noFixes, [op], true)?.text).not.toContain("Fix it anyway");
+    expect(digestText(target, [op], true)?.text).toContain("Fix it anyway");
+    // No key in the Worker: Fix it anyway can't run, so the digest doesn't promise it.
+    expect(digestText(target, [op], false)?.text).not.toContain("Fix it anyway");
     const res = await app.fetch(
       await slackRequest(
         "/slack/commands",
@@ -1121,7 +1123,7 @@ describe("queue and cron", () => {
     expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args.channel)).toEqual(
       [HOTFIX, HOTFIX],
     );
-    expect(digestText(target, [])).toBeNull();
+    expect(digestText(target, [], true)).toBeNull();
   });
 });
 
@@ -1898,10 +1900,37 @@ describe("fixes on a lead's own Claude plan", () => {
     ).toBe(true);
   });
 
-  it("tells the jobs whether the buttons are on", async () => {
+  it("tells the jobs whether the plan buttons are on, and whether the Worker holds a key", async () => {
     const { app, deps } = await setup();
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: true });
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: true, api: true });
     deps.planOwners = [];
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: false });
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: false, api: true });
+    deps.secrets.anthropic = "";
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: false, api: false });
+  });
+
+  it("leaves Retry off a stopped note without a key, and keeps the plan button", async () => {
+    const { t, app, deps, calls, settle } = await setup("running");
+    deps.secrets.anthropic = "";
+    const body = JSON.stringify({ state: "failed", error: "the agent stopped" });
+    await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
+    await settle();
+    const stopped = calls.find((c) => String(c.args.text).startsWith("This one stopped"));
+    const blocks = JSON.stringify(stopped?.args.blocks);
+    expect(blocks).toContain("fix_subscription");
+    expect(blocks).not.toContain('"retry"');
+  });
+
+  it("sends Fix it anyway on an older post back to the plan button without a key, saying so once", async () => {
+    const { s, t, click, deps, calls, dispatched } = await setup("routed");
+    deps.secrets.anthropic = "";
+    await click(LEAD, "fix_anyway");
+    expect(dispatched).toEqual([]);
+    expect((await s.getTicket(t.id))?.state).toBe("routed");
+    const notes = calls.filter((c) => c.method === "chat.postMessage");
+    expect(notes.map((c) => c.args.text)).toEqual([
+      "Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.",
+    ]);
+    expect(JSON.stringify(notes[0]?.args.blocks)).toContain("fix_subscription");
   });
 });

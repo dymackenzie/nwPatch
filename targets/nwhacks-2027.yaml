@@ -28,8 +28,8 @@ areas:
       Scenes are scroll-driven and animated (use-parted-on-scroll, use-scroll-progress, MotionGate).
       FAQ text is code only if it matches src/constants/faq.ts; otherwise it comes from Firestore and is CMS content.
       Styling is Tailwind; use the existing scale and components rather than one-off values.
-    # Tickets only for QA: back to auto once the fix agent's key is in the Worker.
-    risk: never           # auto: job starts on its own. ask: waits for a member's "Fix it". never: reply and tag the owner, no job
+    # Fixes start from a lead's Claude plan button. Back to auto once the agent's key is in the Worker.
+    risk: ask             # auto: job starts on its own. ask: waits for a member's "Fix it". never: reply and tag the owner, no job
     kinds: [site-bug, design, content, opinion]
     urls: { staging: https://dev-nwplus-nwhacks2027.web.app, prod: https://nwhacks.io }
     preview: { adapter: firebase-pr-comment, site: dev-nwplus-root }

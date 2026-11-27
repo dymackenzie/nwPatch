@@ -16,7 +16,8 @@ function bySection(tickets: Ticket[]) {
     .join("\n");
 }
 
-export function digestText(target: Target, tickets: Ticket[]) {
+// api: whether the Worker holds the agent's key, which Fix it anyway runs on.
+export function digestText(target: Target, tickets: Ticket[], api: boolean) {
   const fresh = tickets.filter((t) => !t.digested_at);
   const opinions = fresh.filter((t) => t.kind === "opinion" && t.state === "routed");
   const art = fresh.filter((t) => t.needs_art && t.state === "routed");
@@ -27,9 +28,8 @@ export function digestText(target: Target, tickets: Ticket[]) {
 
   const parts = [`*${slackText(target.name)} digest*`];
   if (opinions.length) {
-    const anyway = target.areas.some((a) => a.risk !== "never")
-      ? " (each post has Fix it anyway)"
-      : "";
+    const anyway =
+      api && target.areas.some((a) => a.risk !== "never") ? " (each post has Fix it anyway)" : "";
     parts.push(`Design calls for leads${anyway}:\n${bySection(opinions)}`);
   }
   if (art.length) parts.push(`Needs art from the designers:\n${bySection(art)}`);
@@ -64,7 +64,8 @@ export async function daily(d: Deps, now = new Date()) {
       }
     }
 
-    const digest = digestText(t, await d.store.listTickets({ target: t.id, open: true }));
+    const open = await d.store.listTickets({ target: t.id, open: true });
+    const digest = digestText(t, open, !!d.secrets.anthropic);
     if (!digest) continue;
     for (const channel of channels)
       await d.slack.call("chat.postMessage", { channel, text: digest.text });

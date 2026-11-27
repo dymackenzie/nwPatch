@@ -27,7 +27,7 @@ pnpm exec wrangler login
 pnpm exec wrangler d1 create hotfix-bot        # put the database_id in wrangler.toml
 pnpm run db:migrate
 pnpm exec wrangler secret put HOTFIX_API_SECRET   # a long random string; the same value goes in GitHub
-pnpm exec wrangler secret put ANTHROPIC_API_KEY   # the hotfix-bot-agent key; skip while every area is risk: never (step 7)
+pnpm exec wrangler secret put ANTHROPIC_API_KEY   # the hotfix-bot-agent key; skip while every area is risk: never (step 7), or for plan-only fixes (step 12)
 pnpm run deploy
 ```
 
@@ -126,6 +126,10 @@ Someone with Firebase access runs `firebase hosting:channel:list --site dev-nwpl
 A fallback for when the API path can't run (no key, or the day's budget is spent), or when a lead would rather spend their own plan. Any lead can connect their own plan, and a run always uses the plan of the person who pressed the button: nothing is pooled, and nothing ever falls back from one person's plan to another's. Anthropic's terms let a subscriber run Claude Code in CI for their own work, but a tool other people trigger has to use an API key, so a run on someone's plan only ever starts when that person presses "Fix with my Claude plan" (or "Run the follow-up with my Claude plan") themselves. The Worker records each press, `prepare` checks for an unused one and gets the presser's id back, and each press allows one run. Nothing automatic (the queue, `/hotfix resume`, Retry, the cron, triage or follow-ups) can start one.
 
 Triage and the design check always use the club's triage workspace (step 2), since they run on everyone's messages.
+
+### Plan-only fixes
+
+To run fixes only on leads' plans: set `PLAN_OWNERS`, put the area on `risk: ask`, and leave `ANTHROPIC_API_KEY` out of the Worker (skip that line in step 4). Ticket posts then show Not a bug and Fix with my Claude plan. Fix it anyway and Retry stay hidden, since they run on the API: pressing one on an older post sends the ticket back to the plan button with a note. Nothing on a plan run needs the Worker's key, from the press through prepare, the grant, the inputs, the screenshot uploads and publish. Publish and the watcher still need the App on the target repo (or `HOTFIX_PAT`).
 
 ### Connect a lead's plan
 

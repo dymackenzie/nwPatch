@@ -262,7 +262,7 @@ async function prepareRun(
       (!forced && s.paused && "the bot is paused") ||
       (!forced && s.spent_today >= s.per_day_usd && "today's budget is used up") ||
       (target.phase === "frozen" && "the site is archived");
-    if (blocked === "today's budget is used up" && (await plansOn())) {
+    if (blocked === "today's budget is used up" && (await plansOn()).on) {
       // With plans connected, a ticket the API budget can't cover waits for someone's button.
       await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "routed" } });
       const text = `Not starting on the API: ${blocked}.`;

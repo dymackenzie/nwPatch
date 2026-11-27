@@ -9,6 +9,7 @@ import { z } from "zod";
 import type { Inputs } from "./fix.ts";
 import { CREDENTIAL, type GateResult, gate, inspect, mergeBase } from "./gate.ts";
 import { api, apiText, github, need, post, react, slack, type Ticket } from "./lib.ts";
+import { plansOn } from "./report.ts";
 
 // What the fix job hands over through the Worker. It comes from the VM the agent ran on, so it's
 // untrusted: validated here, gated again below, and its text filtered before it goes anywhere.
@@ -121,7 +122,11 @@ async function planLimit(t: Ticket, followup: boolean, resets: string | null) {
           `${t.id}|${t.thread_ts}`,
         ),
       ]
-    : [planButton(t.id), button("Fix it anyway", "fix_anyway", t.id)];
+    : [
+        planButton(t.id),
+        // Fix it anyway runs on the API, so only while the Worker holds the agent's key.
+        ...((await plansOn()).api ? [button("Fix it anyway", "fix_anyway", t.id)] : []),
+      ];
   await post(t.channel, t.thread_ts, text, [
     { type: "section", text: { type: "mrkdwn", text } },
     { type: "actions", elements: again },

@@ -39,12 +39,13 @@ export function startState(kind: string, area: Area, s: State) {
   return { state: "queued", note: null };
 }
 
-// Whether any lead has connected a Claude plan (the Worker holds the list).
-// A failed check means no plan button, never a lost ticket post.
+// on: whether any lead has connected a Claude plan (the Worker holds the list). api: whether the
+// Worker holds the agent's key, which Fix it anyway and Retry run on. A failed check means no plan
+// button and the API buttons as before, never a lost ticket post.
 export const plansOn = async () =>
-  api<{ on: boolean } | null>("/plans")
-    .then((r) => r?.on === true)
-    .catch(() => false);
+  api<{ on?: boolean; api?: boolean } | null>("/plans")
+    .then((r) => ({ on: r?.on === true, api: r?.api !== false }))
+    .catch(() => ({ on: false, api: true }));
 
 function statusText(open: OpenTicket[], fixes: boolean) {
   if (!fixes)
@@ -124,7 +125,7 @@ export async function report(dir: string) {
   const hotfix = target.slack.channels[0] as string;
   const topLevelHere = !r.thread_ts && r.channel === hotfix;
   const reportable = t.items.filter((it) => it.kind !== "duplicate" && it.kind !== "not_site");
-  const plan = await plansOn();
+  const plans = await plansOn();
   const link = (
     await slack<{ permalink: string }>("chat.getPermalink", {
       channel: r.channel,
@@ -208,7 +209,7 @@ export async function report(dir: string) {
           update.channel,
           update.thread_ts,
           "Thanks, that's enough to go on.",
-          ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
+          ticketBlocks(ticket, extra, link, plans.on, area.risk !== "never", plans.api),
           PREVIEW,
         );
         // This post has the buttons now, so it's the one that changes when the ticket closes.
@@ -252,14 +253,14 @@ export async function report(dir: string) {
           r.channel,
           r.ts,
           fallback,
-          ticketBlocks(ticket, extra, null, plan, area.risk !== "never"),
+          ticketBlocks(ticket, extra, null, plans.on, area.risk !== "never", plans.api),
           PREVIEW,
         )
       : await post(
           hotfix,
           null,
           fallback,
-          ticketBlocks(ticket, extra, link, plan, area.risk !== "never"),
+          ticketBlocks(ticket, extra, link, plans.on, area.risk !== "never", plans.api),
           PREVIEW,
         );
     await api(`/tickets/${ticket.id}`, {
