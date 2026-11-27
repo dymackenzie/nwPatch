@@ -205,7 +205,7 @@ describe("report", () => {
     expect(posts[0]?.blocks).toContain("faq cut off<https://slack.test/p|​>");
     expect(posts[0]?.blocks).not.toContain("Source message");
     expect(posts[0]).toMatchObject({ unfurl_links: "true", unfurl_media: "false" });
-    expect(sent("POST", /reactions\.add/).map(slackArgs)[0]?.name).toBe("robot_face");
+    expect(sent("POST", /reactions\.add/).map(slackArgs)[0]?.name).toBe("eyes");
   });
 
   it("shows a reporter's Q&A as Q&A, escaped once", async () => {

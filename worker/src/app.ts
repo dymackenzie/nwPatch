@@ -107,6 +107,11 @@ async function intake(
     source,
     ticket,
   });
+  // Eyes as soon as it's read, so nobody thinks they're ignored. Triage goes ahead if it fails.
+  if (fresh)
+    d.defer(
+      d.slack.call("reactions.add", { channel, timestamp: m.ts, name: "eyes" }).catch(() => {}),
+    );
   // A failed dispatch leaves dispatched_at empty, and the cron sends it again. So does a hold: a
   // screenshot right after its text waits for that triage, so it joins the ticket instead of
   // making another. Other people's replies never wait.

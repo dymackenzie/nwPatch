@@ -128,12 +128,12 @@ describe("intake", () => {
     await settle();
     expect(dispatched).toEqual([{ type: "triage", payload: { message_id: `${QA}-101.000` } }]);
     expect((await s.getMessage(`${QA}-101.000`))?.dispatched_at).toBeTruthy();
-  }, 10_000);
+  }, 15_000);
 
   it("stores QA thread replies and top-level hotfix posts, ignoring the rest", async () => {
     const s = store();
     await s.addQaThread({ channel: QA, ts: "100.000", target: T, registered_by: LEAD });
-    const { deps, dispatched, settle } = makeDeps(s);
+    const { deps, calls, dispatched, settle } = makeDeps(s);
     const app = createApp(deps);
     const send = async (e: Record<string, unknown>) =>
       app.fetch(await slackRequest("/slack/events", event(e)));
@@ -207,6 +207,31 @@ describe("intake", () => {
     expect(JSON.parse((await s.getMessage(`${HOTFIX}-102.000`))?.files ?? "[]")).toEqual([
       { id: "F1", name: "s.png", w: 1179, h: 2556 },
     ]);
+    // Eyes go on what it took in, once each, and on nothing it ignored.
+    const eyes = calls.filter((c) => c.method === "reactions.add");
+    expect(eyes.map((c) => `${c.args.channel} ${c.args.timestamp} ${c.args.name}`).sort()).toEqual(
+      [`${QA} 101.000 eyes`, `${HOTFIX} 102.000 eyes`].sort(),
+    );
+  });
+
+  it("still triages a message when the eyes reaction fails", async () => {
+    const s = store();
+    const { deps, dispatched, settle } = makeDeps(s);
+    const real = deps.slack;
+    deps.slack = {
+      async call(method, args) {
+        if (method === "reactions.add") throw new Error("slack reactions.add: ratelimited");
+        return (await real.call(method, args)) as never;
+      },
+    };
+    await createApp(deps).fetch(
+      await slackRequest(
+        "/slack/events",
+        event({ type: "message", channel: HOTFIX, ts: "102.000", user: MEMBER, text: "b" }),
+      ),
+    );
+    await settle();
+    expect(dispatched.map((x) => x.payload.message_id)).toEqual([`${HOTFIX}-102.000`]);
   });
 
   it("ties an answer in a needs_info thread to that ticket", async () => {

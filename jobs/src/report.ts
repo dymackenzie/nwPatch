@@ -270,7 +270,8 @@ export async function report(dir: string) {
     });
   }
 
-  if (created) await react(r.channel, r.ts, "robot_face");
+  // The Worker adds eyes when it reads the message; this covers a reaction that failed there.
+  if (created) await react(r.channel, r.ts, "eyes");
   await api(`/messages/${encodeURIComponent(r.message_id)}/triaged`, { method: "POST" });
 }
 
