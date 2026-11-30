@@ -178,7 +178,9 @@ async function publishRun(ticketId: string, checkout: string) {
   if (!t.branch) throw new Error("ticket has no branch");
 
   // The Worker posts a failure with a Retry button. A follow-up goes back to its open PR instead.
-  const fail = async (why: string) => {
+  // note: what the agent found, posted first so it reads before the failure.
+  const fail = async (why: string, note = "") => {
+    if (note) await say(note);
     await api(`/tickets/${t.id}`, {
       method: "PATCH",
       body: { state: followup ? "pr_open" : "failed", error: why.slice(0, 300) },
@@ -193,14 +195,16 @@ async function publishRun(ticketId: string, checkout: string) {
   if (result.agent_limit && t.auth === "subscription")
     return planLimit(t, followup, result.agent_limit.resets);
   if (!result.agent_ok) return fail(`the agent stopped (${result.agent_error ?? "unknown"})`);
+  // The summary goes in Slack and, under pr_gate environment, the PR. A run that commits nothing
+  // posts it too, so a lead sees what the agent found, like where a fix it couldn't make belongs.
+  const leaks = CREDENTIAL.test(result.summary);
+  const found = leaks ? "" : slackText(prText(result.summary));
   if (followup && !result.patch.trim()) {
     await api(`/tickets/${t.id}`, { method: "PATCH", body: { state: "pr_open", error: null } });
-    return void (await say("Nothing in the reply needed a change."));
+    return void (await say(found || "Nothing in the reply needed a change."));
   }
-  if (!result.gate_ok) return fail(result.gate_reasons.join("; ") || "the gate failed");
-  // The summary goes in Slack and, under pr_gate environment, the PR.
-  if (CREDENTIAL.test(result.summary))
-    return fail("the summary looks like it holds a key or token");
+  if (!result.gate_ok) return fail(result.gate_reasons.join("; ") || "the gate failed", found);
+  if (leaks) return fail("the summary looks like it holds a key or token");
 
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: checkout, stdio: "pipe", encoding: "utf8" });
@@ -213,7 +217,7 @@ async function publishRun(ticketId: string, checkout: string) {
   }
   const { changes, patch } = inspect(checkout, mergeBase(checkout, `origin/${inputs.base}`));
   const again = gate(changes, area, { patch, forbidden: new Set(inputs.hashes ?? []) });
-  if (!again.ok) return fail(again.reasons.join("; "));
+  if (!again.ok) return fail(again.reasons.join("; "), found);
 
   // Looked up before any push: under pr_gate none, an open PR's branch is never pushed directly.
   const owner = target.repo.split("/")[0];
@@ -270,7 +274,7 @@ async function publishRun(ticketId: string, checkout: string) {
     );
   }
 
-  const summary = slackText(prText(result.summary)) || "Fixed.";
+  const summary = found || "Fixed.";
   // pr_gate none: the target's PR workflows would run this code with deploy secrets before anyone
   // read it, so a lead opens the PR after reading the diff. environment: those workflows wait for
   // a lead's approval, so the bot can open the draft itself.

@@ -27,4 +27,4 @@ Bash runs one allowed command at a time (pnpm, node, npx playwright, git status,
 
 ## Finish
 
-Write `{{REPORT_DIR}}/summary.md`: 2 to 4 plain lines for Slack saying what was wrong, what changed and which files. No names, no links, no em dashes. If you couldn't reproduce or fix it, say what you tried instead, and change nothing.
+Write `{{REPORT_DIR}}/summary.md`: 2 to 4 plain lines for Slack saying what was wrong, what changed and which files. No names, no links, no em dashes. If you couldn't reproduce or fix it, say what you tried instead, and change nothing. If the fix needs a change you can't make here (in another repo, in content that lives in the CMS or a database, or in files outside the area's paths), say what needs changing and where, so a lead can pass it on.

@@ -2,6 +2,21 @@
 
 Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 are unit and Worker tested but have never run against real Slack, GitHub or Cloudflare.
 
+## Live test (2026-11-30)
+
+Checked on Nov 30: the Worker deployed on Nov 27 has the plan-only code, D1 is migrated, GitHub's main matches, and triage made and posted 3 tickets on Nov 27 (all closed since). No fix has run yet, so everything from the plan button on is untested.
+
+Push the Nov 30 changes first (jobs and the playbook only, no Worker deploy): a run that commits nothing posts the agent's note, and a report about something other than the site gets a one-line reply.
+
+Without the App there are no webhooks, so the watcher (PR opened, preview, merge, deploy) only runs on GitHub's cron, and that has fired every 5 to 11 hours since Nov 27. Until that's fixed, run `gh workflow run watch -R dymackenzie/nwPatch` after each GitHub step.
+
+1. Post a small known bug with a screenshot in #nwhacks-qa. Expect eyes, then a ticket in #nwhacks-hotfix with only Not a bug and Fix with my Claude plan.
+2. Another lead presses the plan button: "Connect your Claude plan first".
+3. Mackenzie presses it. In Actions, ticket: prepare, fix-subscription, publish. Then a thread post with the diff link, and hotfix/<id> on external-templates.
+4. Open the PR into nwhacks2027_dev from that link, wait for Firebase's preview, run the watcher: the preview link lands in the thread.
+5. Reply in the thread asking for a tweak: the follow-up button. Press it: a side branch post. Press Push to the PR.
+6. Merge, wait for firebase_deploy, run the watcher: the ticket post says Live and has no buttons.
+
 ## Audit (2026-11-26)
 
 Fixed, each with a test: 1 (follow-ups on an open PR under pr_gate none go to a side branch, pushed by a lead's Push to the PR), 2, 3, 4, 5, 7 to 12, and the budget day now ends at midnight in Vancouver.
@@ -35,3 +50,4 @@ Also open: every reply on an open fix still starts a full agent run (only the em
 4. Optional: an Actions-side digest if the account's cron triggers are taken (runbook).
 5. Triage on msg 18 is fixed (now a duplicate of msg 17's navbar ticket); keep an eye on short screenshot replies in real nwHacks QA.
 6. The plan path's user and egress setup was tested in Docker (Ubuntu 24.04, dummy token). Not yet on a real GitHub runner: check that the agent user can run pnpm, Playwright and claude from the paths the job sets up, and that the Firebase hosts in `egress` are enough for the build.
+7. If you want it: start the watcher from the Worker's 5-minute cron while a ticket has a branch, so QA doesn't wait on GitHub's cron or the App's webhooks.

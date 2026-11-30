@@ -236,6 +236,37 @@ describe("report", () => {
     expect(sent("POST", /reactions\.add/)).toEqual([]);
   });
 
+  it("answers a report that's only about something other than the site", async () => {
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+    on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+    await report(dir([item({ kind: "not_site", summary: "portal login fails" })]));
+    expect(sent("POST", /\/api\/tickets$/)).toEqual([]);
+    expect(sent("POST", /chat\.postMessage/).map(slackArgs)).toEqual([
+      expect.objectContaining({
+        channel: "C0QA",
+        thread_ts: "50.000",
+        text: "This doesn't look like it's about the nwHacks 2027 site, so the bot didn't make a ticket for it. If it is, reply with where on the page.",
+      }),
+    ]);
+    expect(sent("POST", /\/api\/messages\/.+\/triaged$/)).toHaveLength(1);
+  });
+
+  it("says nothing extra when the same message also had a site report", async () => {
+    on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
+    on(
+      "POST",
+      /\/api\/tickets$/,
+      () => ({ ...ticket({ state: "queued", post_ts: null }), created: true }),
+      201,
+    );
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("POST", /\/api\/messages\/.+\/triaged$/, () => new Response(null, { status: 204 }));
+    await report(dir([item({ kind: "not_site", summary: "portal login fails" }), item()]));
+    const texts = sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).not.toContain("doesn't look like");
+  });
+
   it("updates the needs_info ticket an answer belongs to instead of opening another", async () => {
     on("GET", /\/api\/state\//, () => ({ paused: false, spent_today: 0, per_day_usd: 40 }));
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ state: "needs_info" }));
@@ -679,7 +710,7 @@ describe("publish", () => {
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({ state: "running", branch: "hotfix/x-abc123", inputs: followInputs }),
     );
-    on("GET", /\/api\/tickets\/abc123\/result$/, () => result());
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ summary: "" }));
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
     await publish("abc123", checkout());
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
@@ -687,6 +718,65 @@ describe("publish", () => {
     ]);
     expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
       "Nothing in the reply needed a change.",
+    ]);
+  });
+
+  it("says what the agent found instead when a follow-up changes nothing", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", inputs: followInputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+      result({ summary: "The reply asks for new FAQ copy, which lives in Firestore & the CMS." }),
+    );
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    await publish("abc123", checkout());
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "The reply asks for new FAQ copy, which lives in Firestore &amp; the CMS.",
+    ]);
+  });
+
+  it("posts what the agent found before the failure when a fix commits nothing", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", inputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+      result({
+        summary: "The redirect lives in firebase.json, outside src/**, so it needs a person.",
+        gate_ok: false,
+        gate_reasons: ["the agent changed nothing"],
+      }),
+    );
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    await publish("abc123", checkout());
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "The redirect lives in firebase.json, outside src/**, so it needs a person.",
+    ]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+      { state: "failed", error: "the agent changed nothing" },
+    ]);
+    // The Worker's "This one stopped" note follows the PATCH, so the agent's words come first.
+    const order = calls.flatMap((c) =>
+      /chat\.postMessage/.test(c.url) ? ["post"] : c.method === "PATCH" ? ["patch"] : [],
+    );
+    expect(order).toEqual(["post", "patch"]);
+  });
+
+  it("never posts a summary that looks like a token, even from a run that failed", async () => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", inputs: followInputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+      result({
+        patch: followPatch,
+        summary: "tried, and xoxb-1-2-3",
+        gate_ok: false,
+        gate_reasons: ["src/b.ts is outside src/**"],
+      }),
+    );
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    await publish("abc123", checkout());
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "No new commit: src/b.ts is outside src/**.",
     ]);
   });
 

@@ -271,6 +271,13 @@ export async function report(dir: string) {
     });
   }
 
+  // A report that's only about something else gets a line instead of silence.
+  if (t.items.length && t.items.every((it) => it.kind === "not_site"))
+    await post(
+      r.channel,
+      thread,
+      `This doesn't look like it's about the ${slackText(target.name)} site, so the bot didn't make a ticket for it. If it is, reply with where on the page.`,
+    );
   // The Worker adds eyes when it reads the message; this covers a reaction that failed there.
   if (created) await react(r.channel, r.ts, "eyes");
   await api(`/messages/${encodeURIComponent(r.message_id)}/triaged`, { method: "POST" });
