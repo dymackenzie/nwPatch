@@ -315,10 +315,10 @@ async function publishRun(ticketId: string, checkout: string) {
     await say(
       `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${gateNote}${gateNote ? ` <${pr.html_url}/checks|checks>` : ""}`,
     );
-  } else {
-    // GitHub's PR form, filled in like the bot's own PRs, with the diff under it for the lead.
-    const form = new URLSearchParams({
-      quick_pull: "1",
+  } else if (thread) {
+    // Open the PR opens it with this title and body. The diff link has GitHub's PR form filled in
+    // with them too, for a lead who'd rather open it there.
+    const pull = {
       title: prTitle(t.section, t.summary),
       body: prBody(
         template(checkout),
@@ -327,12 +327,19 @@ async function publishRun(ticketId: string, checkout: string) {
         again,
         "Pushed by nwPatch, opened by a lead.",
       ),
-    });
+    };
+    await api(`/settings/pr:${t.id}`, { method: "PUT", body: pull });
+    const diff = `https://github.com/${target.repo}/compare/${inputs.base}...${t.branch}`;
     // Slack wants & escaped, even inside a link.
-    const compare = `https://github.com/${target.repo}/compare/${inputs.base}...${t.branch}?${String(form).replaceAll("&", "&amp;")}`;
-    await say(
-      `${summary}\nThe fix is on its branch. A lead reads <${compare}|the diff> and opens the PR from there; the bot picks it up when they do.`,
-    );
+    const form = `${diff}?${String(new URLSearchParams({ quick_pull: "1", ...pull })).replaceAll("&", "&amp;")}`;
+    const line = (url: string) =>
+      `${summary}\nThe fix is on its branch. A lead reads <${url}|the diff>, then presses Open the PR.`;
+    // A section holds 3000 characters, so a long summary gets the plain diff link.
+    const text = line(form).length <= 3000 ? line(form) : line(diff);
+    await post(thread.channel, thread.ts, text, [
+      { type: "section", text: { type: "mrkdwn", text } },
+      { type: "actions", elements: [button("Open the PR", "open_pr", t.id)] },
+    ]);
   }
   const [channel, ts] = splitMessageId(t.message_id);
   if (channel && ts) await react(channel, ts, "hammer_and_wrench");

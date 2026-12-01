@@ -106,10 +106,13 @@ async function linkPr(t: Ticket, branch: string) {
     `/repos/${repo}/pulls?head=${repo.split("/")[0]}:${encodeURIComponent(branch)}&state=all`,
   );
   if (!pr) return t;
-  return api<Ticket>(`/tickets/${t.id}`, {
+  const linked = await api<Ticket>(`/tickets/${t.id}`, {
     method: "PATCH",
     body: { pr_number: pr.number, pr_url: pr.html_url, pr_opened_at: pr.created_at },
   });
+  if (t.channel && t.thread_ts)
+    await post(t.channel, t.thread_ts, `PR: <${pr.html_url}|#${pr.number}>`);
+  return linked;
 }
 
 export async function watch(ticketId: string, now = Date.now()) {

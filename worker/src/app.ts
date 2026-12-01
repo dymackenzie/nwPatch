@@ -576,6 +576,14 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
     await d.dispatch("push_followup", { ticket_id: t.id, target: target.id });
     return note(d, t, `<@${user}> is pushing the follow-up to the PR.`);
   }
+  // pr_gate none: a lead who read the diff opens the PR from the thread instead of GitHub's form.
+  if (action.action_id === "open_pr") {
+    if (t.pr_number) return reply(`The PR is already open: <${t.pr_url}|#${t.pr_number}>.`);
+    if (t.state !== "pr_open" || !(await d.store.getSetting(`pr:${t.id}`)))
+      return reply("There's no PR waiting to be opened.");
+    await d.dispatch("open_pr", { ticket_id: t.id, target: target.id });
+    return note(d, t, `<@${user}> is opening the PR.`);
+  }
   if (action.action_id === "not_a_bug" && canMove(t.state, "closed")) {
     await move(d, t, { state: "closed" }, `Closed as not a bug by <@${user}>`);
     return note(d, t, `Closed as not a bug by <@${user}>.`);
@@ -719,6 +727,7 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
           pr_url: pr.html_url,
           pr_opened_at: new Date().toISOString(),
         });
+        await note(d, byBranch, `PR: <${pr.html_url}|#${pr.number}>`);
       }
       if (ticket) await watch(t);
     }
@@ -775,7 +784,7 @@ export async function tick(d: Deps, now = new Date()) {
 }
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
-const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|push:[a-z0-9]{6})$/;
+const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr):[a-z0-9]{6})$/;
 const LEASES = /^figma-render:[a-z0-9-]+$/;
 
 export function createApp(d: Deps) {

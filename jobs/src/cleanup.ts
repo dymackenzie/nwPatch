@@ -41,6 +41,8 @@ export async function cleanup(ticketId: string) {
       await github(`${git}/refs/heads/${w.side}`, { method: "DELETE" });
     await api(`/settings/push:${t.id}`, { method: "DELETE" });
   }
+  // The title and body Open the PR would have used.
+  await api(`/settings/pr:${t.id}`, { method: "DELETE" });
   const diff = await gone(
     github<Compare>(`/repos/${target.repo}/compare/${baseBranch(target)}...${t.branch}`),
   );

@@ -5,7 +5,7 @@ name: ticket
 # secret-holding jobs would restore. jobs/test/workflows.test.ts checks both rules below.
 on:
   repository_dispatch:
-    types: [triage, fix, followup, recheck, push_followup]
+    types: [triage, fix, followup, recheck, push_followup, open_pr]
   workflow_dispatch:
     inputs:
       message_id:
@@ -388,6 +388,48 @@ jobs:
           HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
           GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
         run: node jobs/src/push.ts "$TICKET_ID"
+
+  # A lead read the diff and pressed Open the PR (pr_gate none). GitHub's API only, with no checkout
+  # of the target, so nothing from the branch runs here.
+  open-pr:
+    if: github.event.action == 'open_pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      TICKET_ID: ${{ github.event.client_payload.ticket_id }}
+    steps:
+      - name: Check the id
+        run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
+      - name: Target repos
+        id: repos
+        run: |
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+      - name: App token
+        id: app
+        if: vars.HOTFIX_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repos.outputs.names }}
+          permission-pull-requests: write
+      - name: Open the PR
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+        run: node jobs/src/open.ts "$TICKET_ID"
 
   # Anything above that crashed: mark the ticket failed so the Worker posts a Retry button.
   # Holds only the API secret and runs no code from the jobs that failed.

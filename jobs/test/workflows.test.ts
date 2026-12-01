@@ -155,12 +155,14 @@ describe("workflow secrets", () => {
     }
   });
 
-  it("pushes a follow-up to a PR with GitHub's API alone, checking out nothing but the bot", () => {
+  it("pushes a follow-up or opens a PR with GitHub's API alone, checking out nothing but the bot", () => {
     const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
-    const steps = ticket.jobs["push-followup"]?.steps as { uses?: string; with?: object }[];
-    const checkouts = steps.filter((s) => s.uses?.startsWith("actions/checkout"));
-    expect(checkouts).toHaveLength(1);
-    expect(checkouts[0]?.with).not.toHaveProperty("repository");
+    for (const job of ["push-followup", "open-pr"]) {
+      const steps = ticket.jobs[job]?.steps as { uses?: string; with?: object }[];
+      const checkouts = steps.filter((s) => s.uses?.startsWith("actions/checkout"));
+      expect(checkouts).toHaveLength(1);
+      expect(checkouts[0]?.with).not.toHaveProperty("repository");
+    }
   });
 
   it("uses no dependency cache anywhere secrets or untrusted code run", () => {

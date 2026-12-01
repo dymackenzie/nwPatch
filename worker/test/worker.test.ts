@@ -739,6 +739,51 @@ describe("controls", () => {
     ]);
   });
 
+  it("opens the PR on a lead's press of Open the PR, once publish left its title and body", async () => {
+    const s = store();
+    const t = await newTicket(s, {
+      ...base,
+      message_id: "m",
+      state: "pr_open",
+      branch: "hotfix/faq-x-abc123",
+      channel: HOTFIX,
+      thread_ts: "800.000",
+    });
+    const { deps, dispatched, settle, calls } = makeDeps(s);
+    const replies: string[] = [];
+    deps.fetcher = async (_u, init) => {
+      replies.push(JSON.parse(String(init?.body)).text);
+      return new Response("ok");
+    };
+    const app = createApp(deps);
+    const press = async (user: string) => {
+      const p = {
+        type: "block_actions",
+        user: { id: user },
+        channel: { id: HOTFIX },
+        message: { ts: "1" },
+        response_url: "https://hooks.slack.test/r",
+        actions: [{ action_id: "open_pr", value: t.id }],
+      };
+      await app.fetch(await slackRequest("/slack/interactions", interaction(p)));
+      await settle();
+    };
+    await press(LEAD);
+    expect(replies).toEqual(["There's no PR waiting to be opened."]);
+    await s.setSetting(`pr:${t.id}`, JSON.stringify({ title: "fix: x", body: "y" }));
+    await press(MEMBER);
+    expect(replies.at(-1)).toBe("Only leads can do that.");
+    await press(LEAD);
+    expect(dispatched).toEqual([{ type: "open_pr", payload: { ticket_id: t.id, target: T } }]);
+    expect(calls.find((c) => c.method === "chat.postMessage")?.args.text).toBe(
+      `<@${LEAD}> is opening the PR.`,
+    );
+    await s.updateTicket(t.id, { pr_number: 77, pr_url: "https://github.com/x/pull/77" });
+    await press(LEAD);
+    expect(replies.at(-1)).toBe("The PR is already open: <https://github.com/x/pull/77|#77>.");
+    expect(dispatched).toHaveLength(1);
+  });
+
   it("answers /hotfix status, pause and frames refresh, with the lead check and the cooldown", async () => {
     const s = store();
     await newTicket(s, {
@@ -1286,8 +1331,10 @@ describe("github webhooks", () => {
       message_id: "m",
       state: "pr_open",
       branch: "hotfix/faq-x-abc123",
+      channel: HOTFIX,
+      thread_ts: "600.000",
     });
-    const { deps, settle } = makeDeps(s);
+    const { deps, settle, calls } = makeDeps(s);
     await createApp(deps).fetch(
       await githubRequest("pull_request", {
         action: "opened",
@@ -1301,6 +1348,13 @@ describe("github webhooks", () => {
     );
     await settle();
     expect((await s.getTicket(t.id))?.pr_number).toBe(77);
+    expect(calls.filter((c) => c.method === "chat.postMessage").map((c) => c.args)).toEqual([
+      expect.objectContaining({
+        channel: HOTFIX,
+        thread_ts: "600.000",
+        text: "PR: <https://github.com/nwplus/external-templates/pull/77|#77>",
+      }),
+    ]);
   });
 });
 

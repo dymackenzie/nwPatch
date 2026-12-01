@@ -13,10 +13,10 @@ Without the App there are no webhooks, and GitHub's cron for the watcher (PR ope
 1. Post a small known bug with a screenshot in #nwhacks-qa. Expect eyes, then a ticket in #nwhacks-hotfix with only Not a bug and Fix with my Claude plan.
 2. Another lead presses the plan button: "Connect your Claude plan first".
 3. Mackenzie presses it. In Actions, ticket: prepare, fix-subscription, publish. Then a thread post with the diff link, and hotfix/<id> on external-templates.
-4. Open the PR into nwhacks2027_dev from that link, wait for Firebase's preview, run the watcher: the preview link lands in the thread.
+4. Open the PR into nwhacks2027_dev from that link, wait for Firebase's preview, run the watcher: the preview link lands in the thread. (Once the Worker is deployed with the Dec 1 changes: press Open the PR instead, and the thread gets "PR: #<n>".)
 5. Reply in the thread asking for a tweak: the follow-up button. Press it: a side branch post. Press Push to the PR.
 6. Merge, wait for firebase_deploy: the thread says Merged, then Live, the ticket post says Live and has no buttons, and (once the Dec 1 cleanup change is pushed) the hotfix branch is gone from external-templates.
-7. On the next fix: the diff link opens GitHub's PR form already filled in with the bot's title and body.
+7. On the next fix: the diff link opens GitHub's PR form already filled in with the bot's title and body, and once a lead opens the PR, the thread gets "PR: #<n>" before the preview.
 
 ## Decided (Dec 1)
 
@@ -57,3 +57,5 @@ Also open: every reply on an open fix still starts a full agent run (only the em
 6. The plan path's user and egress setup was tested in Docker (Ubuntu 24.04, dummy token). The first real run showed what Docker couldn't: GitHub ignores a step's env for RUNNER_TEMP, so the agent user looked for the grant in the runner's own temp folder. sudo now sets it. Still not seen on a real runner: the agent user running pnpm, Playwright and claude (sudo keeps the runner's PATH, checked in Docker), and whether the Firebase hosts in `egress` are enough for the build.
 7. Done and checked Dec 1: the Worker's cron starts the watcher every 5 minutes while a ticket is pr_open or merged.
 8. Pushed Dec 1: the cleanup job in watch.yml (jobs/src/cleanup.ts) and the filled-in PR form link. Tested with stubs only; Slack's handling of `&amp;` in the link and the compare API on a real branch are unseen until a live run.
+9. Pushed Dec 1: a "PR: #<n>" post in the thread when the bot finds a PR a lead opened (the watcher on the PAT; the Worker's webhook once the App is in, which needs a Worker deploy).
+10. Pushed Dec 1: an Open the PR button on the diff link post (pr_gate none). A lead's press opens the PR with the form's title and body (ticket.yml open-pr, jobs/src/open.ts). It needs the Worker deployed (the press handler, the open_pr dispatch, the pr:<id> setting): until then a newly published fix fails when it saves the title and body, and cleanup skips done tickets until the Worker accepts the pr:<id> delete. Tested with stubs only: GitHub's 201 on a real PR and Slack's section limit on a real long summary are unseen.

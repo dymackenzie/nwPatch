@@ -8,6 +8,7 @@ import { cleanup, leftovers } from "../src/cleanup.ts";
 import { prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
+import { openPr } from "../src/open.ts";
 import { identity, publish, resetText } from "../src/publish.ts";
 import { pushFollowup } from "../src/push.ts";
 import { report } from "../src/report.ts";
@@ -707,20 +708,29 @@ describe("publish", () => {
     });
   });
 
-  it("opens the diff link on GitHub's PR form, filled in with the bot's title and body", async () => {
+  const pushed = (summary: string) => {
     const { co } = prRemote();
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({ state: "running", branch: "hotfix/x-abc123", inputs }),
     );
-    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
-      result({ patch: followPatch, summary: "Moved the hover peek under a hover media query." }),
-    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () => result({ patch: followPatch, summary }));
     on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => []);
     on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+    on("PUT", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
     on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
-    await publish("abc123", co);
+    return co;
+  };
 
-    const text = sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)[0] ?? "";
+  it("offers Open the PR, and a diff link with GitHub's PR form filled in the same way", async () => {
+    await publish("abc123", pushed("Moved the hover peek under a hover media query."));
+
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.blocks).toContain("open_pr");
+    const pull = sent("PUT", /\/api\/settings\/pr:abc123$/)[0]?.body as {
+      title: string;
+      body: string;
+    };
+    const text = msg?.text ?? "";
     const link = text.match(/<(https:\/\/github\.com\/[^|>]+)\|the diff>/)?.[1] ?? "";
     // Slack's own form for an & in a link.
     expect(link).toContain("&amp;title=");
@@ -734,6 +744,17 @@ describe("publish", () => {
     expect(body).toContain("```text\nMoved the hover peek under a hover media query.\n```");
     expect(body).toContain("From QA ticket `abc123`");
     expect(body).toContain("Pushed by nwPatch, opened by a lead.");
+    expect(pull).toEqual({ title: url.searchParams.get("title"), body });
+  });
+
+  it("gives a summary too long for the form's link the plain diff link", async () => {
+    await publish("abc123", pushed("Moved the hover peek. ".repeat(68)));
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.text).toContain(
+      "<https://github.com/nwplus/external-templates/compare/nwhacks2027_dev...hotfix/x-abc123|the diff>",
+    );
+    expect(msg?.text?.length).toBeLessThanOrEqual(3000);
+    expect(msg?.blocks).toContain("open_pr");
   });
 
   it("says nothing in the reply needed a change when a follow-up's patch is empty", async () => {
@@ -1047,6 +1068,60 @@ describe("push to the PR", () => {
   });
 });
 
+describe("open the PR", () => {
+  const pulls = /api\.github\.com\/repos\/nwplus\/external-templates\/pulls$/;
+  const pull = { title: "fix(faq): faq title cut off", body: "## Description\nFrom QA ticket" };
+  const made = {
+    number: 740,
+    html_url: "https://github.com/nwplus/external-templates/pull/740",
+    created_at: "2026-12-01T09:00:00Z",
+  };
+  const setup = (open: unknown[]) => {
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "pr_open", branch: "hotfix/x-abc123", pr_number: null }),
+    );
+    on("GET", /\/api\/settings\/pr:abc123$/, () => pull);
+    on("GET", /pulls\?head=nwplus:hotfix%2Fx-abc123&state=open$/, () => open);
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    on("DELETE", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
+  };
+  const said = () => sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text);
+
+  it("opens it into the base with publish's title and body, then links it in the thread", async () => {
+    setup([]);
+    on("POST", pulls, () => made, 201);
+    await openPr("abc123");
+    expect(sent("POST", pulls)[0]?.body).toEqual({
+      ...pull,
+      head: "hotfix/x-abc123",
+      base: "nwhacks2027_dev",
+    });
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
+      pr_number: 740,
+      pr_url: made.html_url,
+      pr_opened_at: made.created_at,
+    });
+    expect(sent("DELETE", /\/api\/settings\/pr:abc123$/)).toHaveLength(1);
+    expect(said()).toEqual([`PR: <${made.html_url}|#740>`]);
+  });
+
+  it("links one a lead already opened by hand, and says so when GitHub won't open it", async () => {
+    setup([made]);
+    await openPr("abc123");
+    expect(sent("POST", pulls)).toEqual([]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toMatchObject({ pr_number: 740 });
+    routes = [];
+    setup([]);
+    on("POST", pulls, () => new Response("Validation Failed", { status: 422 }));
+    await openPr("abc123");
+    expect(said()).toEqual([
+      `PR: <${made.html_url}|#740>`,
+      "GitHub wouldn't open the PR. The diff link above still opens it by hand.",
+    ]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toHaveLength(1);
+  });
+});
+
 describe("load", () => {
   const row = {
     channel: "C0QA",
@@ -1209,6 +1284,7 @@ describe("watch", () => {
       { preview_url: "https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app" },
     ]);
     expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "PR: <https://github.com/nwplus/external-templates/pull/736|#736>",
       "Preview: https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app",
     ]);
   });
@@ -1265,6 +1341,7 @@ describe("cleanup", () => {
     on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
     on("GET", gh(`/compare/nwhacks2027_dev\\.\\.\\.${branch}$`), compare);
     on("DELETE", gh(`/git/refs/heads/${branch}$`), () => new Response(null, { status: 204 }));
+    on("DELETE", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
   };
 
   it("deletes a done ticket's branch when every commit on it is the bot's, and forgets it", async () => {
@@ -1273,6 +1350,7 @@ describe("cleanup", () => {
     await cleanup("abc123");
     expect(sent("DELETE", gh(`/git/refs/heads/${branch}$`))).toHaveLength(1);
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([{ branch: null }]);
+    expect(sent("DELETE", /\/api\/settings\/pr:abc123$/)).toHaveLength(1);
   });
 
   it("leaves a done ticket's branches alone when someone else committed to them", async () => {
