@@ -56,7 +56,7 @@ Keep `app.pem` for step 8, then delete both files.
 Fallback while waiting on an owner: the repo under Mackenzie's account and fine-grained PATs, transferred later without changing the workflows.
 - Repo secret `HOTFIX_PAT`: a PAT on `external-templates` with Contents and Pull requests write and Actions read. publish and watch use it when `HOTFIX_APP_CLIENT_ID` isn't set, and commits are credited to the PAT's owner.
 - Worker secret `GITHUB_DISPATCH_TOKEN`: a PAT on the bot repo with Contents write, in place of the App id and key.
-- No webhooks without the App, so the watcher runs on its 10-minute cron only.
+- No webhooks without the App, so the watcher runs on its 10-minute cron only, and finds a PR a lead opened from the bot's branch on its next run. GitHub often runs that cron hours late, so start it by hand (Actions, watch, Run workflow) to pick a PR up sooner.
 
 ## 6. Slack app
 

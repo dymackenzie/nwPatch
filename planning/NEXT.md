@@ -6,7 +6,7 @@ Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 a
 
 Checked on Nov 30: the Worker deployed on Nov 27 has the plan-only code, D1 is migrated, GitHub's main matches, and triage made and posted 3 tickets on Nov 27 (all closed since). No fix has run yet, so everything from the plan button on is untested.
 
-Steps 1 and 2 passed on Nov 30 (ticket kf32dv). Step 3 stopped at once with EACCES on the grant (Me, item 6). Once that fix is pushed, press Fix with my Claude plan on kf32dv again.
+Steps 1 to 3 passed on Nov 30 (ticket kf32dv, PR #736), after the grant fix (Me, item 6). Step 4: the watcher never linked #736, because only the App's webhook gave a ticket its PR number. The watcher now looks the PR up by the bot's branch; push that, then run the watcher.
 
 Without the App there are no webhooks, so the watcher (PR opened, preview, merge, deploy) only runs on GitHub's cron, and that has fired every 5 to 11 hours since Nov 27. Until that's fixed, run `gh workflow run watch -R dymackenzie/nwPatch` after each GitHub step.
 

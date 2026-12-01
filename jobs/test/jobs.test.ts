@@ -10,7 +10,7 @@ import { ask } from "../src/model.ts";
 import { identity, publish, resetText } from "../src/publish.ts";
 import { pushFollowup } from "../src/push.ts";
 import { report } from "../src/report.ts";
-import { watch } from "../src/watch.ts";
+import { due, watch } from "../src/watch.ts";
 
 // The real target file, but on auto whatever it says for now (so these cover the fix path), unless
 // a test sets a risk. A test can also give it extra channels.
@@ -1138,6 +1138,49 @@ describe("watch", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({
       preview_url: "https://dev-nwplus-root--pr734-nwhacks2027-daksh-m812joh7.web.app",
     });
+  });
+
+  it("finds the PR a lead opened from the bot's branch, then posts its preview", async () => {
+    const branch = "hotfix/sponsors-x-abc123";
+    let t = ticket({ state: "pr_open", branch, pr_number: null });
+    on("GET", /\/api\/tickets\?target=/, () => [t, ticket({ id: "zzz999", state: "routed" })]);
+    on("GET", /\/api\/tickets\/abc123$/, () => t);
+    on("GET", gh(`/pulls\\?head=nwplus:${encodeURIComponent(branch)}&state=all$`), () => [
+      {
+        number: 736,
+        html_url: "https://github.com/nwplus/external-templates/pull/736",
+        created_at: "2026-12-01T01:33:01Z",
+      },
+    ]);
+    on("GET", gh("/pulls/736$"), () => ({
+      state: "open",
+      merged: false,
+      merge_commit_sha: null,
+      base: { ref: "nwhacks2027_dev" },
+    }));
+    on("GET", gh("/issues/736/comments"), () => [
+      {
+        user: { login: "github-actions[bot]" },
+        body: "Visit the preview URL: https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app",
+      },
+    ]);
+    on("PATCH", /\/api\/tickets\/abc123$/, (c) => {
+      t = { ...t, ...(c.body as object) };
+      return t;
+    });
+    expect(await due("nwhacks-2027")).toEqual(["abc123"]);
+    await watch("abc123");
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+      {
+        pr_number: 736,
+        pr_url: "https://github.com/nwplus/external-templates/pull/736",
+        pr_opened_at: "2026-12-01T01:33:01Z",
+      },
+      { preview_url: "https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app" },
+    ]);
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "Preview: https://dev-nwplus-root--pr736-hotfix-x-k8afe3av.web.app",
+    ]);
   });
 
   it("closes the bot's PR with a comment when the ticket was closed in Slack", async () => {

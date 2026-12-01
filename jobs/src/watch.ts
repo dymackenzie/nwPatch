@@ -98,9 +98,24 @@ async function move(t: Ticket, body: Record<string, unknown>) {
   }
 }
 
+// Under pr_gate none a lead opens the PR, and only the App's webhook would tell the Worker, so a
+// branch the bot pushed gets its PR looked up here. Any state: the watcher may run hours later.
+async function linkPr(t: Ticket, branch: string) {
+  const repo = getTarget(t.target).repo;
+  const [pr] = await github<{ number: number; html_url: string; created_at: string }[]>(
+    `/repos/${repo}/pulls?head=${repo.split("/")[0]}:${encodeURIComponent(branch)}&state=all`,
+  );
+  if (!pr) return t;
+  return api<Ticket>(`/tickets/${t.id}`, {
+    method: "PATCH",
+    body: { pr_number: pr.number, pr_url: pr.html_url, pr_opened_at: pr.created_at },
+  });
+}
+
 export async function watch(ticketId: string, now = Date.now()) {
   // Fetched fresh, right before acting, so a second watcher run doesn't post the same thing again.
-  const t = await api<Ticket>(`/tickets/${ticketId}`);
+  let t = await api<Ticket>(`/tickets/${ticketId}`);
+  if (t?.state === "pr_open" && t.branch && !t.pr_number) t = await linkPr(t, t.branch);
   if (!t?.pr_number) return;
   const target = getTarget(t.target);
   const area = target.areas.find((a) => a.id === t.area) ?? (target.areas[0] as Area);
@@ -192,7 +207,8 @@ export async function due(targetId?: string) {
     (x) => x.phase !== "frozen" && (!targetId || x.id === targetId),
   )) {
     for (const x of await api<Ticket[]>(`/tickets?target=${t.id}`)) {
-      if (!x.pr_number) continue;
+      // A pushed branch counts too: a lead may have opened its PR since.
+      if (!x.pr_number && !(x.state === "pr_open" && x.branch)) continue;
       if (
         x.state === "pr_open" ||
         x.state === "merged" ||
