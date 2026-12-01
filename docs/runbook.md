@@ -24,6 +24,10 @@ What the sandbox does and doesn't stop: it stops sudo, reading other processes, 
 
 GitHub turns off scheduled workflows after 60 days without repo activity. At each launch, open Actions, `watch`, and enable it if it says it's disabled. The Worker starts the watcher every 5 minutes while a fix is out (and the App's webhooks, once installed), so the cron is only the backstop. To check one ticket by hand: Run workflow with its id.
 
+## The bot's branches
+
+Once a ticket is merged, live or closed, the watch workflow's cleanup job deletes its branch on the target repo, and any follow-up side branch nobody pushed. It only deletes a branch whose commits are all the bot's (a merge from the base doesn't count), so a branch someone else committed to stays until they delete it. On the PAT fallback the bot commits as the PAT's owner with their GitHub noreply address, so that person's own commits made with the same address count as the bot's.
+
 ## Refresh the frame pack
 
 Only `frames.yml` calls Figma's render endpoints, under a Worker lease so two never overlap. A design check that wants fresher frames asks the Worker, which starts at most one refresh an hour, and that refresh only renders if the Figma file changed. To force it: `/hotfix frames refresh` (leads, once an hour), then `/hotfix frames` to check the labels. On a rate limit the bot waits out Retry-After twice, then keeps the last pack and says so in the frames thread. Without a token, export FINAL FOR DEV's frames at 1x and post them in the pinned thread; the newest file with a name wins, and `frame_pack.labels` overrides a label.

@@ -6,16 +6,21 @@ Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 a
 
 Checked on Nov 30: the Worker deployed on Nov 27 has the plan-only code, D1 is migrated, GitHub's main matches, and triage made and posted 3 tickets on Nov 27 (all closed since). No fix has run yet, so everything from the plan button on is untested.
 
-Steps 1 to 3 passed on Nov 30 (ticket kf32dv, PR #736), after the grant fix (Me, item 6). Step 4: the watcher never linked #736, because only the App's webhook gave a ticket its PR number. The watcher now looks the PR up by the bot's branch; push that, then run the watcher.
+Steps 1 to 4 passed by Dec 1 (ticket kf32dv, PR #736), after two fixes: the agent user's temp folder (Me, item 6), and the watcher finding a PR by the bot's branch (before, only the App's webhook gave a ticket its PR number). Next: step 5 or 6.
 
-Without the App there are no webhooks, and GitHub's cron for the watcher (PR opened, preview, merge, deploy) has fired every 5 to 11 hours since Nov 27. Once the Worker is deployed with the Dec 1 change, it starts the watcher every 5 minutes while a fix is out. Until then, run `gh workflow run watch -R dymackenzie/nwPatch` after each GitHub step.
+Without the App there are no webhooks, and GitHub's cron for the watcher (PR opened, preview, merge, deploy) has fired every 5 to 11 hours since Nov 27. Since the Dec 1 deploy the Worker starts the watcher every 5 minutes while a fix is out; its first run linked #736 and posted the preview.
 
 1. Post a small known bug with a screenshot in #nwhacks-qa. Expect eyes, then a ticket in #nwhacks-hotfix with only Not a bug and Fix with my Claude plan.
 2. Another lead presses the plan button: "Connect your Claude plan first".
 3. Mackenzie presses it. In Actions, ticket: prepare, fix-subscription, publish. Then a thread post with the diff link, and hotfix/<id> on external-templates.
 4. Open the PR into nwhacks2027_dev from that link, wait for Firebase's preview, run the watcher: the preview link lands in the thread.
 5. Reply in the thread asking for a tweak: the follow-up button. Press it: a side branch post. Press Push to the PR.
-6. Merge, wait for firebase_deploy, run the watcher: the ticket post says Live and has no buttons.
+6. Merge, wait for firebase_deploy: the thread says Merged, then Live, the ticket post says Live and has no buttons, and (once the Dec 1 cleanup change is pushed) the hotfix branch is gone from external-templates.
+7. On the next fix: the diff link opens GitHub's PR form already filled in with the bot's title and body.
+
+## Decided (Dec 1)
+
+Plan runs stay on the owner's own press, wherever they run. Anthropic's Consumer Terms bar automated access except through an API key, and Claude Code's legal page says plan sign-in is for ordinary individual use, not for routing requests on other people's behalf. Fixes that start by themselves use the API key (`risk: auto`, up to $3 a fix). dyhome isn't used as a runner: the bot repo is public, a fix runs untrusted report text and the target's build scripts next to the family share, Hermes and the tailnet, and GitHub's runners are faster and free for public repos.
 
 ## Audit (2026-11-26)
 
@@ -27,7 +32,7 @@ Left for after QA:
 13. Dead code: parseFigmaLink (jobs/src/frames.ts) and its test, diffSince (jobs/src/gate.ts), the small-change and question kinds (targets/src/schema.ts) and playbooks/small-change.md.
 14. Copies that must change together: the price table (worker/src/grants.ts, jobs/src/model.ts) and the plan and push button builders (worker/src/app.ts, jobs/src/report.ts, jobs/src/publish.ts); move both into targets/src/shared.ts.
 
-Also open: every reply on an open fix still starts a full agent run (only the empty-patch message changed), and a side branch nobody pushes stays on the target repo until someone deletes it.
+Also open: every reply on an open fix still starts a full agent run (only the empty-patch message changed).
 
 ## You (Mackenzie)
 
@@ -50,4 +55,5 @@ Also open: every reply on an open fix still starts a full agent run (only the em
 4. Optional: an Actions-side digest if the account's cron triggers are taken (runbook).
 5. Triage on msg 18 is fixed (now a duplicate of msg 17's navbar ticket); keep an eye on short screenshot replies in real nwHacks QA.
 6. The plan path's user and egress setup was tested in Docker (Ubuntu 24.04, dummy token). The first real run showed what Docker couldn't: GitHub ignores a step's env for RUNNER_TEMP, so the agent user looked for the grant in the runner's own temp folder. sudo now sets it. Still not seen on a real runner: the agent user running pnpm, Playwright and claude (sudo keeps the runner's PATH, checked in Docker), and whether the Firebase hosts in `egress` are enough for the build.
-7. Done Dec 1: the Worker's cron starts the watcher every 5 minutes while a ticket is pr_open or merged. Check after the deploy that a watch run shows up in Actions every 5 minutes while kf32dv is open.
+7. Done and checked Dec 1: the Worker's cron starts the watcher every 5 minutes while a ticket is pr_open or merged.
+8. Pushed Dec 1: the cleanup job in watch.yml (jobs/src/cleanup.ts) and the filled-in PR form link. Tested with stubs only; Slack's handling of `&amp;` in the link and the compare API on a real branch are unseen until a live run.

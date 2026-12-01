@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
+import { cleanup, leftovers } from "../src/cleanup.ts";
 import { prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
@@ -706,6 +707,35 @@ describe("publish", () => {
     });
   });
 
+  it("opens the diff link on GitHub's PR form, filled in with the bot's title and body", async () => {
+    const { co } = prRemote();
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", inputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+      result({ patch: followPatch, summary: "Moved the hover peek under a hover media query." }),
+    );
+    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => []);
+    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    await publish("abc123", co);
+
+    const text = sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)[0] ?? "";
+    const link = text.match(/<(https:\/\/github\.com\/[^|>]+)\|the diff>/)?.[1] ?? "";
+    // Slack's own form for an & in a link.
+    expect(link).toContain("&amp;title=");
+    const url = new URL(link.replaceAll("&amp;", "&"));
+    expect(url.pathname).toBe(
+      "/nwplus/external-templates/compare/nwhacks2027_dev...hotfix/x-abc123",
+    );
+    expect(url.searchParams.get("quick_pull")).toBe("1");
+    expect(url.searchParams.get("title")).toBe("fix(faq): faq title cut off");
+    const body = url.searchParams.get("body");
+    expect(body).toContain("```text\nMoved the hover peek under a hover media query.\n```");
+    expect(body).toContain("From QA ticket `abc123`");
+    expect(body).toContain("Pushed by nwPatch, opened by a lead.");
+  });
+
   it("says nothing in the reply needed a change when a follow-up's patch is empty", async () => {
     on("GET", /\/api\/tickets\/abc123$/, () =>
       ticket({ state: "running", branch: "hotfix/x-abc123", inputs: followInputs }),
@@ -1211,6 +1241,79 @@ describe("watch", () => {
     on("PATCH", /\/api\/tickets\/abc123$/, () => ({ error: "can't move live to live" }), 409);
     await watch("abc123");
     expect(sent("POST", /chat\.postMessage/)).toEqual([]);
+  });
+});
+
+describe("cleanup", () => {
+  const gh = (path: string) =>
+    new RegExp(`api\\.github\\.com/repos/nwplus/external-templates${path}`);
+  const branch = "hotfix/faq-x-abc123";
+  const bot = "7+hotfix-bot@users.noreply.github.com";
+  const commit = (email: string, parents = 1) => ({
+    parents: Array(parents).fill({ sha: "p" }),
+    commit: { author: { email } },
+  });
+  let t = ticket();
+  const setup = (state: string, compare: () => unknown) => {
+    t = ticket({ state, branch, pr_number: 9 });
+    on("GET", /\/api\/tickets\/abc123$/, () => t);
+    on("PATCH", /\/api\/tickets\/abc123$/, (c) => {
+      t = { ...t, ...(c.body as object) };
+      return t;
+    });
+    on("GET", /\/api\/settings\/push:abc123$/, () => new Response("none", { status: 404 }));
+    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+    on("GET", gh(`/compare/nwhacks2027_dev\\.\\.\\.${branch}$`), compare);
+    on("DELETE", gh(`/git/refs/heads/${branch}$`), () => new Response(null, { status: 204 }));
+  };
+
+  it("deletes a done ticket's branch when every commit on it is the bot's, and forgets it", async () => {
+    // A lead's Update branch adds a merge commit: that's the base coming in, not their own work.
+    setup("merged", () => ({ commits: [commit(bot), commit("lead@example.com", 2)] }));
+    await cleanup("abc123");
+    expect(sent("DELETE", gh(`/git/refs/heads/${branch}$`))).toHaveLength(1);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([{ branch: null }]);
+  });
+
+  it("leaves a done ticket's branches alone when someone else committed to them", async () => {
+    const side = "hotfix/abc123-followup-c0ffee1";
+    on("GET", /\/api\/settings\/push:abc123$/, () => ({ side, head: "a", commit: "c" }));
+    on("GET", gh(`/git/ref/heads/${side}$`), () => ({ object: { sha: "someone-elses" } }));
+    on("DELETE", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
+    setup("closed", () => ({ commits: [commit(bot), commit("lead@example.com")] }));
+    await cleanup("abc123");
+    expect(sent("DELETE", /api\.github\.com/)).toEqual([]);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
+  });
+
+  it("deletes a follow-up's side branch nobody pushed, and forgets a branch that's already gone", async () => {
+    const side = "hotfix/abc123-followup-c0ffee1";
+    const waiting = { side, head: "a".repeat(40), commit: "c".repeat(40) };
+    on("GET", /\/api\/settings\/push:abc123$/, () => waiting);
+    on("GET", gh(`/git/ref/heads/${side}$`), () => ({ object: { sha: waiting.commit } }));
+    on("DELETE", gh(`/git/refs/heads/${side}$`), () => new Response(null, { status: 204 }));
+    on("DELETE", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
+    setup("live", () => new Response("Not Found", { status: 404 }));
+    await cleanup("abc123");
+    expect(sent("DELETE", gh(`/git/refs/heads/${side}$`))).toHaveLength(1);
+    expect(sent("DELETE", /\/api\/settings\/push:abc123$/)).toHaveLength(1);
+    expect(sent("DELETE", gh(`/git/refs/heads/${branch}$`))).toEqual([]);
+    expect(t.branch).toBeNull();
+  });
+
+  it("picks done tickets that still have a branch, from the last two days", async () => {
+    const old = new Date(Date.now() - 3 * 86_400_000).toISOString();
+    on("GET", /\/api\/tickets\?target=/, () => [
+      ticket({ id: "mrg001", state: "merged", branch }),
+      ticket({ id: "liv001", state: "live", branch }),
+      ticket({ id: "cls001", state: "closed", branch }),
+      ticket({ id: "cls002", state: "closed", branch, updated_at: old }),
+      ticket({ id: "liv002", state: "live" }),
+      ticket({ id: "opn001", state: "pr_open", branch }),
+      ticket({ id: "clm001", state: "claimed", branch }),
+      ticket({ id: "fld001", state: "failed", branch }),
+    ]);
+    expect(await leftovers("nwhacks-2027")).toEqual(["mrg001", "liv001", "cls001"]);
   });
 });
 

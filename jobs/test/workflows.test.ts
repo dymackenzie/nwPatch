@@ -220,6 +220,21 @@ describe("workflow secrets", () => {
     }
   });
 
+  // The watcher opens preview pages in a browser, so its token can't write the target's code.
+  it("deletes the bot's branches from a job of their own, never from the watcher", () => {
+    const watch = workflows.find((w) => w.file === "watch.yml")?.wf as Workflow;
+    const appToken = (job: string) =>
+      ((watch.jobs[job]?.steps as { uses?: string; with?: object }[] | undefined) ?? []).find((s) =>
+        s.uses?.startsWith("actions/create-github-app-token"),
+      )?.with;
+    expect(appToken("watch")).not.toHaveProperty("permission-contents");
+    expect(appToken("cleanup")).toMatchObject({ "permission-contents": "write" });
+    expect(watch.jobs.cleanup?.needs).toBe("watch");
+    const cleanup = JSON.stringify(watch.jobs.cleanup);
+    expect(cleanup).toContain("node jobs/src/cleanup.ts");
+    expect(cleanup).not.toMatch(/watch\.ts|playwright|BROWSERS|SLACK_BOT_TOKEN/);
+  });
+
   it("never triggers on pull_request_target, and the job workflows only on dispatch or schedule", () => {
     for (const { file, wf } of workflows) {
       const on = Object.keys(typeof wf.on === "string" ? { [wf.on]: null } : (wf.on as object));

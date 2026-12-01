@@ -70,3 +70,47 @@ jobs:
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           node jobs/src/watch.ts "$TARGET"
+
+  # Deletes the branches of tickets that are done. Its own VM and token: deleting a branch takes
+  # write access to the target's code, which the watcher, opening preview pages in a browser, never
+  # holds. GitHub's API only; nothing from the target runs here.
+  cleanup:
+    needs: watch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ github.event.client_payload.target || inputs.target || 'all' }}
+      WORKER_URL: ${{ vars.WORKER_URL }}
+    steps:
+      - name: Check the id
+        run: '[[ "$TARGET" == all || "$TARGET" =~ ^[a-z0-9-]+$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @nwplus/hotfix-jobs...
+      - name: Target repos
+        id: repos
+        run: |
+          node --input-type=module -e 'import { loadTargets } from "./targets/src/load.ts"; console.log("names=" + [...new Set(loadTargets().map((t) => t.repo.split("/")[1]))].join(","))' >> "$GITHUB_OUTPUT"
+      - name: App token
+        id: app
+        if: vars.HOTFIX_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.HOTFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOTFIX_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repos.outputs.names }}
+          permission-contents: write
+      - name: Clean up
+        env:
+          HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.HOTFIX_PAT }}
+          HOTFIX_APP_SLUG: ${{ vars.HOTFIX_APP_SLUG }}
+        run: node jobs/src/cleanup.ts "$TARGET"

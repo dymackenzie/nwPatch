@@ -53,9 +53,10 @@ export function prBody(
   summary: string,
   ticket: Pick<Ticket, "id">,
   g: Pick<GateResult, "files" | "lines">,
+  by = "Opened as a draft by nwPatch.",
 ) {
   const description = `\`\`\`text\n${prText(summary)}\n\`\`\`\n\nFrom QA ticket \`${ticket.id}\`. Before and after screenshots are in the ticket's Slack thread.`;
-  const other = `Opened as a draft by nwPatch. Gate: ${g.files} files, ${g.lines} lines. Lint and tests ran in the bot's sandbox; see this PR's CI.`;
+  const other = `${by} Gate: ${g.files} files, ${g.lines} lines. Lint and tests ran in the bot's sandbox; see this PR's CI.`;
   if (!template) return `## Description\n${description}\n\n## Other considerations\n${other}\n`;
   return template
     .split("\n")
@@ -315,7 +316,20 @@ async function publishRun(ticketId: string, checkout: string) {
       `${summary}\n<${pr.html_url}|Draft PR>${followup ? " (new commit)" : ""}.${gateNote}${gateNote ? ` <${pr.html_url}/checks|checks>` : ""}`,
     );
   } else {
-    const compare = `https://github.com/${target.repo}/compare/${inputs.base}...${t.branch}`;
+    // GitHub's PR form, filled in like the bot's own PRs, with the diff under it for the lead.
+    const form = new URLSearchParams({
+      quick_pull: "1",
+      title: prTitle(t.section, t.summary),
+      body: prBody(
+        template(checkout),
+        result.summary,
+        t,
+        again,
+        "Pushed by nwPatch, opened by a lead.",
+      ),
+    });
+    // Slack wants & escaped, even inside a link.
+    const compare = `https://github.com/${target.repo}/compare/${inputs.base}...${t.branch}?${String(form).replaceAll("&", "&amp;")}`;
     await say(
       `${summary}\nThe fix is on its branch. A lead reads <${compare}|the diff> and opens the PR from there; the bot picks it up when they do.`,
     );
