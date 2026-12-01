@@ -32,6 +32,8 @@ export type Grant = {
   inflight: number;
 };
 
+// Which plan button a press was: each one allows exactly one run of that kind.
+export type PressKind = "fix" | "followup" | "redo";
 export type QaThread = { channel: string; ts: string; target: string; registered_by: string };
 
 export const TICKET_FIELDS = [
@@ -108,13 +110,8 @@ export interface Store {
   settle(hash: string, reserved: number, actual: number): Promise<void>;
   useUpload(hash: string): Promise<boolean>;
   setAuth(ticket: string, auth: Ticket["auth"]): Promise<void>;
-  addPress(p: { ticket: string; user: string; kind: "fix" | "followup" }): Promise<void>;
-  claimPress(
-    ticket: string,
-    kind: "fix" | "followup",
-    runId: string,
-    since: string,
-  ): Promise<string | null>;
+  addPress(p: { ticket: string; user: string; kind: PressKind }): Promise<void>;
+  claimPress(ticket: string, kind: PressKind, runId: string, since: string): Promise<string | null>;
   setPlanOwner(ticket: string, owner: string): Promise<void>;
 }
 
@@ -522,7 +519,7 @@ export class D1Store implements Store {
       .run();
   }
 
-  async addPress(p: { ticket: string; user: string; kind: "fix" | "followup" }) {
+  async addPress(p: { ticket: string; user: string; kind: PressKind }) {
     await this.db
       .prepare("insert into presses (id, ticket, user, kind, at) values (?, ?, ?, ?, ?)")
       .bind(newId(), p.ticket, p.user, p.kind, now())
@@ -531,7 +528,7 @@ export class D1Store implements Store {
 
   // One press, one run: the newest unused press is spent by the first run that claims it, and
   // the run learns who pressed (whose plan it is), never anyone else.
-  async claimPress(ticket: string, kind: "fix" | "followup", runId: string, since: string) {
+  async claimPress(ticket: string, kind: PressKind, runId: string, since: string) {
     const r = await this.db
       .prepare(
         "update presses set used_run = ? where id = (select id from presses where ticket = ? and kind = ? and used_run is null and at > ? order by at desc limit 1) returning user",

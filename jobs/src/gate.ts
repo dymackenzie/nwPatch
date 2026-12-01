@@ -72,6 +72,8 @@ export function gate(
       reasons.push(`an added line is over ${MAX_LINE} characters`);
     if (added.some((l) => CREDENTIAL.test(l)))
       reasons.push("an added line looks like a key or token");
+    if (added.some((l) => /^\+(<{7}|>{7})( |$)/.test(l)))
+      reasons.push("it leaves merge conflict markers");
   }
   return { ok: reasons.length === 0, reasons, files: changes.length, lines, changes };
 }

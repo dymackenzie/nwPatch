@@ -204,6 +204,31 @@ describe("triage JSON", () => {
     expect(p).toContain("‹/ticket›\n# Note from a lead");
   });
 
+  it("tells a redo which files conflict, and to skip reproducing a bug that's already fixed", () => {
+    const p = assemblePrompt({
+      target,
+      area: target.areas[0] as Area,
+      reportDir: "/r",
+      images: [],
+      frame: null,
+      ticket: {
+        id: "abc123",
+        kind: "site-bug",
+        sections: ["faq"],
+        summary: "cut off",
+        text: "faq is cut off",
+        device: null,
+        browser: null,
+        viewport: null,
+        forced: false,
+      },
+      redo: { base: "nwhacks2027_dev", conflicts: ["src/a.ts"] },
+    });
+    expect(p).toContain("# This is a redo on the latest nwhacks2027_dev");
+    expect(p).toContain("Files with conflict markers: `src/a.ts`.");
+    expect(p).toContain("take no before shots");
+  });
+
   it("names the open ticket made from the post a reply hangs off", () => {
     const p = triagePrompt(target, report(), [
       { id: "abc123", kind: "site-bug", state: "routed", section: "faq", summary: "cut off" },

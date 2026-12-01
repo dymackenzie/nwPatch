@@ -24,6 +24,7 @@ export type PromptTicket = {
 };
 
 export type Followup = { thread: { author: string; text: string }[]; diff: string };
+export type Redo = { base: string; conflicts: string[] };
 
 export function viewports(ticket: PromptTicket, frameWidth?: number) {
   const list = [
@@ -48,6 +49,7 @@ export function assemblePrompt(o: {
   images: string[];
   frame: { path: string; width: number; label: string } | null;
   followup?: Followup;
+  redo?: Redo;
 }) {
   const { target, area, ticket, frame } = o;
   const viewport = ticket.viewport ?? "393x852";
@@ -93,6 +95,15 @@ export function assemblePrompt(o: {
   if (o.followup) {
     parts.push(
       `# This is a follow-up\n\nThe branch already has a fix (diff below). Someone replied in the ticket thread. Change the branch to address the reply, then take new before and after shots (before is the branch as it is now).\n\n<thread>\n${o.followup.thread.map((m) => `${m.author}: ${fence(m.text)}`).join("\n")}\n</thread>\n\n<diff>\n${o.followup.diff.slice(0, 20_000)}\n</diff>`,
+    );
+  }
+  if (o.redo) {
+    const { base, conflicts } = o.redo;
+    const files = conflicts.length
+      ? conflicts.map((f) => `\`${f}\``).join(", ")
+      : "none (it merged cleanly after all)";
+    parts.push(
+      `# This is a redo on the latest ${base}\n\nThis ticket's PR conflicts with ${base}, which has moved on since the fix. The checkout is the latest ${base} with the PR's branch merged in, not committed. Files with conflict markers: ${files}. Resolve every conflict so the fix still does what it did and ${base}'s newer changes stay, and change nothing else. This replaces the reproduce steps above: the fix is already in the tree, so take no before shots. Build, take after shots at the same viewports, and check the reported problem is still fixed. In the summary, say what conflicted and how you resolved it.`,
     );
   }
   parts.push(

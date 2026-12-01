@@ -31,7 +31,7 @@ import {
   writeJson,
 } from "./lib.ts";
 import { loadMessage } from "./load.ts";
-import { assemblePrompt, type Followup, type PromptTicket } from "./prompt.ts";
+import { assemblePrompt, type Followup, type PromptTicket, type Redo } from "./prompt.ts";
 import { plansOn } from "./report.ts";
 
 // A Slack user id, checked before it goes into an environment name.
@@ -51,6 +51,7 @@ export function runAgentStep(o: {
   images: string[];
   frame: { path: string; width: number; label: string } | null;
   followup?: Followup;
+  redo?: Redo;
   transcript: string;
 }) {
   mkdirSync(join(o.reportDir, "shots"), { recursive: true });
@@ -128,8 +129,9 @@ export function shotPairs(shots: string[], viewport: string | null) {
   }));
 }
 
+// redo: the PR conflicts with its base, so the fix is made again on the latest base.
 type Job = {
-  mode: "fix" | "followup";
+  mode: "fix" | "followup" | "redo";
   ticket: Ticket;
   base: string;
   branch: string;
@@ -154,6 +156,8 @@ export type Inputs = {
   images: number[];
   frame: { file: number; label: string; page: boolean; width: number } | null;
   hashes: string[];
+  // A redo: the PR head the watcher saw conflicting. Push to the PR only replaces that head.
+  head?: string;
 };
 
 type ThreadMessage = {
@@ -174,14 +178,14 @@ type ThreadMessage = {
 // marked failed with the reason, and the Worker posts it with a Retry button.
 // auth subscription: a run on the plan owner's Claude plan. It only goes ahead if the Worker has an
 // unused press of the owner's button for this ticket, so a hand-made dispatch can't use the token.
-// A crash leaves a fix where Retry reaches it, and a follow-up back on its open PR.
-export async function prepare(ticketId: string, followupTs?: string, auth = "api") {
+// A crash leaves a fix where Retry reaches it, and a follow-up or redo back on its open PR.
+export async function prepare(ticketId: string, followupTs?: string, auth = "api", redo = false) {
   try {
-    return await prepareRun(ticketId, followupTs, auth);
+    return await prepareRun(ticketId, followupTs, auth, redo);
   } catch (e) {
     await api(`/tickets/${ticketId}`, {
       method: "PATCH",
-      body: { state: followupTs ? "pr_open" : "failed", error: "prepare failed" },
+      body: { state: followupTs || redo ? "pr_open" : "failed", error: "prepare failed" },
     }).catch(() => null);
     throw e;
   }
@@ -191,13 +195,14 @@ async function prepareRun(
   ticketId: string,
   followupTs?: string,
   auth = "api",
+  redo = false,
 ): Promise<(Inputs & { plan_owner: string | null }) | null> {
   const ticket = await api<Ticket>(`/tickets/${ticketId}`);
   if (!ticket) return null;
   const target = getTarget(ticket.target);
   assertRunner(target);
   const area = target.areas.find((a) => a.id === ticket.area) ?? (target.areas[0] as Area);
-  const mode = followupTs ? "followup" : "fix";
+  const mode = redo ? "redo" : followupTs ? "followup" : "fix";
   // Fixes are off here (risk never): nothing runs, whatever the force flag or press, and a ticket
   // that got queued anyway goes back to the leads.
   if (area.risk === "never") {
@@ -281,6 +286,9 @@ async function prepareRun(
   } else if (ticket.state !== "pr_open" || !ticket.branch) {
     return null;
   }
+  const conflict =
+    mode === "redo" ? await api<{ head?: string }>(`/settings/conflict:${ticket.id}`) : null;
+  if (mode === "redo" && !/^[0-9a-f]{40}$/.test(conflict?.head ?? "")) return null;
 
   await api(`/tickets/${ticket.id}`, { method: "PATCH", body: { state: "running" } });
   const tmp = mkdtempSync(join(tmpdir(), "prepare-"));
@@ -372,9 +380,39 @@ async function prepareRun(
     images,
     frame,
     hashes,
+    head: conflict?.head,
   };
   await api(`/tickets/${ticket.id}/inputs`, { method: "PUT", body: inputs });
   return { ...inputs, plan_owner: planOwner };
+}
+
+// A redo's starting point: the PR's branch merged into the latest base, uncommitted, with conflict
+// markers left for the agent. Returns the files that conflict.
+export function mergeForRedo(cwd: string, branch: string, base: string) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+  const ref = `refs/remotes/origin/${branch}`;
+  // Both sides as deep, so the merge finds where the branch left the base (deepened from there).
+  const refs = [`+refs/heads/${branch}:${ref}`, `+refs/heads/${base}:refs/remotes/origin/${base}`];
+  git("fetch", "--quiet", "--no-tags", "--depth=200", "origin", ...refs);
+  mergeBase(cwd, ref);
+  const unmerged = () => git("diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
+  try {
+    git(
+      "-c",
+      "user.name=nwPatch",
+      "-c",
+      "user.email=nwpatch@localhost",
+      "merge",
+      "--quiet",
+      "--no-commit",
+      "--no-ff",
+      ref,
+    );
+  } catch (e) {
+    // A conflict fails the merge, which is the point. Anything else leaves nothing unmerged.
+    if (!unmerged().length) throw e;
+  }
+  return unmerged();
 }
 
 const grantFile = () => join(need("RUNNER_TEMP"), "hotfix-grant");
@@ -514,7 +552,7 @@ if (import.meta.main) {
   const [cmd, a, b] = process.argv.slice(2);
   if (cmd === "prepare" && a) {
     const auth = process.env.HOTFIX_AUTH === "subscription" ? "subscription" : "api";
-    const inputs = await prepare(a, b, auth);
+    const inputs = await prepare(a, b, auth, process.env.HOTFIX_REDO === "true");
     output("go", inputs ? "true" : "false");
     if (inputs) {
       const area = getTarget(inputs.ticket.target).areas.find((x) => x.id === inputs.ticket.area);
@@ -544,6 +582,10 @@ if (import.meta.main) {
         job.mode === "followup"
           ? { thread: job.thread, diff: inspect(cwd, mergeBase(cwd, `origin/${job.base}`)).patch }
           : undefined;
+      const redo =
+        job.mode === "redo"
+          ? { base: job.base, conflicts: mergeForRedo(cwd, job.branch, job.base) }
+          : undefined;
       const run = await runAgentStep({
         target,
         area,
@@ -553,6 +595,7 @@ if (import.meta.main) {
         images: job.images,
         frame: job.frame,
         followup,
+        redo,
         transcript: transcriptPath(dir),
       });
       writeJson(join(dir, "agent.json"), run);

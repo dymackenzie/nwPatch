@@ -2,7 +2,8 @@ import { getTarget } from "@nwplus/hotfix-targets/load";
 import { api, github, post, type Ticket } from "./lib.ts";
 
 // What publish left for a follow-up it put on a side branch: the PR's head it built on, and its commit.
-type Waiting = { side: string; head: string; commit: string };
+// force: a redo, built on the latest base, so it replaces the PR's branch instead of adding to it.
+type Waiting = { side: string; head: string; commit: string; force?: boolean };
 
 // A lead pressed Push to the PR. GitHub's API only, with no checkout, so nothing from either branch
 // runs here. It fast-forwards the PR's branch to the bot's one follow-up commit, and refuses if the
@@ -27,12 +28,14 @@ export async function pushFollowup(ticketId: string) {
     return void (await say(
       "Not pushed: the side branch holds something other than the bot's one follow-up commit.",
     ));
+  // Even a redo's replace never loses anyone's commits: the PR's head is still the one it redid.
   await github(`${git}/refs/heads/${t.branch}`, {
     method: "PATCH",
-    body: { sha: w.commit, force: false },
+    body: { sha: w.commit, force: w.force === true },
   });
   await github(`${git}/refs/heads/${w.side}`, { method: "DELETE" }).catch(() => null);
   await api(`/settings/push:${ticketId}`, { method: "DELETE" });
+  if (w.force) await api(`/settings/conflict:${ticketId}`, { method: "DELETE" });
   await say("Pushed to the PR.");
 }
 

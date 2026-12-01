@@ -5,7 +5,7 @@ name: ticket
 # secret-holding jobs would restore. jobs/test/workflows.test.ts checks both rules below.
 on:
   repository_dispatch:
-    types: [triage, fix, followup, recheck, push_followup, open_pr]
+    types: [triage, fix, followup, recheck, push_followup, open_pr, redo]
   workflow_dispatch:
     inputs:
       message_id:
@@ -129,7 +129,7 @@ jobs:
   # Its own VM, which never runs the agent or the target's code, so it may hold the Slack, Figma
   # and API secrets. Checks the ticket, marks it running and leaves its inputs in the Worker.
   prepare:
-    if: github.event.action == 'fix' || github.event.action == 'followup' || inputs.ticket_id != ''
+    if: github.event.action == 'fix' || github.event.action == 'followup' || github.event.action == 'redo' || inputs.ticket_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -148,6 +148,8 @@ jobs:
       FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
       # Only the Worker's owner-press handler sends this, and prepare checks the press anyway.
       HOTFIX_AUTH: ${{ github.event.client_payload.auth }}
+      # A redo of a PR that conflicts with its base: the fix again, on the latest base.
+      HOTFIX_REDO: ${{ github.event.action == 'redo' }}
     steps:
       - name: Check the ids
         run: '[[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] && [[ -z "$FOLLOWUP_TS" || "$FOLLOWUP_TS" =~ ^[0-9]+\.[0-9]+$ ]]'
@@ -442,12 +444,13 @@ jobs:
     env:
       TICKET_ID: ${{ github.event.client_payload.ticket_id || inputs.ticket_id }}
       FOLLOWUP_TS: ${{ github.event.client_payload.ts }}
+      ACTION: ${{ github.event.action }}
       HOTFIX_API_SECRET: ${{ secrets.HOTFIX_API_SECRET }}
     steps:
-      # A crashed follow-up goes back to its open PR; a crashed fix gets Retry.
+      # A crashed follow-up or redo goes back to its open PR; a crashed fix gets Retry.
       - run: |
           [[ "$TICKET_ID" =~ ^[a-z0-9]{6}$ ]] || exit 0
-          state=failed; [[ -n "$FOLLOWUP_TS" ]] && state=pr_open
+          state=failed; [[ -n "$FOLLOWUP_TS" || "$ACTION" == redo ]] && state=pr_open
           curl -sS -X PATCH "$WORKER_URL/api/tickets/$TICKET_ID" \
             -H "authorization: Bearer $HOTFIX_API_SECRET" -H "content-type: application/json" \
             --data "{\"state\":\"$state\",\"error\":\"the job crashed; its run is in the ticket workflow\"}" || true

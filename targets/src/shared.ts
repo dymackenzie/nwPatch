@@ -109,6 +109,10 @@ const button = (text: string, action_id: string, value: string) => ({
 // Runs on the presser's own plan; the Worker refuses anyone who hasn't connected one.
 export const planButton = (id: string) => button("Fix with my Claude plan", "fix_subscription", id);
 
+// Redoes a fix whose PR conflicts with its base, also on the presser's own plan.
+export const redoButton = (id: string) =>
+  button("Redo it with my Claude plan", "redo_subscription", id);
+
 // A ticket's post: made by triage, and redrawn by the Worker once the ticket is done (its state then
 // has no buttons). extra lines are the bot's own text (already escaped where they quote anything).
 // plan: add the button a lead with a connected Claude plan presses to run the fix on it.

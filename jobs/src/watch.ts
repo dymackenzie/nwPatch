@@ -5,9 +5,11 @@ import { join } from "node:path";
 import type { Area, Target } from "@nwplus/hotfix-targets";
 import { siteUrl } from "@nwplus/hotfix-targets/helpers";
 import { getTarget, loadTargets } from "@nwplus/hotfix-targets/load";
+import { redoButton } from "@nwplus/hotfix-targets/shared";
 import { previews } from "./adapters.ts";
 import { api, github, post, react, slackUpload, type Ticket } from "./lib.ts";
 import { splitMessageId } from "./publish.ts";
+import { plansOn } from "./report.ts";
 import { shot } from "./shot.ts";
 import { defaultViewport, parseViewport } from "./viewport.ts";
 
@@ -15,6 +17,10 @@ type Pr = {
   state: "open" | "closed";
   merged: boolean;
   merge_commit_sha: string | null;
+  // false when it conflicts with the base, null while GitHub works it out. Unlike mergeable_state,
+  // it says so for a draft too.
+  mergeable: boolean | null;
+  head: { sha: string };
   base: { ref: string };
 };
 const PREVIEW_GRACE = 15 * 60_000;
@@ -115,6 +121,29 @@ async function linkPr(t: Ticket, branch: string) {
   return linked;
 }
 
+// Said once per head, with GitHub's editor and, with plans on, the redo button. The head is what a
+// redo builds on and what Push to the PR checks, so it comes from GitHub, never the agent's VM.
+async function conflicted(t: Ticket, pr: Pr, repo: string) {
+  const key = `/settings/conflict:${t.id}`;
+  if ((await api<{ head: string }>(key))?.head === pr.head.sha) return;
+  await api(key, { method: "PUT", body: { head: pr.head.sha } });
+  if (!t.channel || !t.thread_ts) return;
+  const plans = (await plansOn()).on;
+  const editor = `https://github.com/${repo}/pull/${t.pr_number}/conflicts`;
+  const text = `This PR conflicts with ${pr.base.ref} now. Resolve it in <${editor}|GitHub's editor>${plans ? `, or press the button to have the bot redo the fix on the latest ${pr.base.ref}` : ""}.`;
+  await post(
+    t.channel,
+    t.thread_ts,
+    text,
+    plans
+      ? [
+          { type: "section", text: { type: "mrkdwn", text } },
+          { type: "actions", elements: [redoButton(t.id)] },
+        ]
+      : undefined,
+  );
+}
+
 export async function watch(ticketId: string, now = Date.now()) {
   // Fetched fresh, right before acting, so a second watcher run doesn't post the same thing again.
   let t = await api<Ticket>(`/tickets/${ticketId}`);
@@ -153,6 +182,10 @@ export async function watch(ticketId: string, now = Date.now()) {
   }
 
   if (pr.state === "open" && t.state === "pr_open") {
+    const conflict = `/settings/conflict:${t.id}`;
+    if (pr.mergeable === false) await conflicted(t, pr, target.repo);
+    // Cleared by a redo or a lead, so an old redo button has nothing left to do.
+    else if (pr.mergeable && (await api(conflict))) await api(conflict, { method: "DELETE" });
     if (t.preview_url) return;
     const url = await previews[area.preview.adapter](target.repo, t.pr_number, area.preview.site);
     if (url) {

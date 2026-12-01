@@ -64,6 +64,16 @@ describe("gate", () => {
     ]);
   });
 
+  it("refuses a patch that leaves merge conflict markers, and not a line that only looks close", () => {
+    const left = "+++ b/src/a.ts\n+<<<<<<< HEAD\n+uno\n+=======\n+two\n+>>>>>>> hotfix/x\n";
+    expect(gate([change({})], area, { patch: left }).reasons).toEqual([
+      "it leaves merge conflict markers",
+    ]);
+    expect(gate([change({})], area, { patch: "+++ b/src/a.ts\n+// <<<<<<< not one\n" }).ok).toBe(
+      true,
+    );
+  });
+
   it("refuses a symlink, even under public/", () => {
     const r = repo();
     symlinkSync("../../../../etc/passwd", join(r.dir, "public/leak.txt"));

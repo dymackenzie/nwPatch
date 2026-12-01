@@ -16,7 +16,8 @@ export type Dispatch = (
     | "frames"
     | "recheck"
     | "push_followup"
-    | "open_pr",
+    | "open_pr"
+    | "redo",
   payload: Record<string, unknown>,
 ) => Promise<void>;
 

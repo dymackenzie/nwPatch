@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usageLimit } from "../src/agent.ts";
 import { cleanup, leftovers } from "../src/cleanup.ts";
-import { prepare } from "../src/fix.ts";
+import { mergeForRedo, prepare } from "../src/fix.ts";
 import { load } from "../src/load.ts";
 import { ask } from "../src/model.ts";
 import { openPr } from "../src/open.ts";
@@ -579,6 +579,42 @@ describe("prepare on the owner's plan", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/)[0]?.body).toEqual({ state: "running" });
   });
 
+  it("redoes on the PR head the watcher saw, and starts nothing without one", async () => {
+    process.env.GITHUB_RUN_ID = "558";
+    const head = "a".repeat(40);
+    const open = () =>
+      ticket({ auth: "subscription", state: "pr_open", branch: "hotfix/x-abc123", pr_number: 5 });
+    on("GET", /\/api\/tickets\/abc123$/, open);
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
+    on("GET", /\/api\/settings\/conflict:abc123$/, () => new Response("none", { status: 404 }));
+    expect(await prepare("abc123", undefined, "subscription", true)).toBeNull();
+    expect(sent("POST", /claim-press/)[0]?.body).toEqual({ run_id: "558", kind: "redo" });
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/)).toEqual([]);
+    routes = [];
+    on("GET", /\/api\/tickets\/abc123$/, open);
+    on("POST", /\/api\/tickets\/abc123\/claim-press$/, () => ({ owner: "U0OWNER002" }));
+    on("GET", /\/api\/settings\/conflict:abc123$/, () => ({ head }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket({ state: "running" }));
+    on("GET", /\/api\/messages\//, () => ({
+      channel: "C0QA",
+      ts: "100.000",
+      thread_ts: null,
+      user: "U1",
+      target: "nwhacks-2027",
+      ticket: null,
+    }));
+    on("POST", /conversations\.history/, () => ({ ok: true, messages: [{ ts: "100.000" }] }));
+    on("POST", /conversations\.replies/, () => ({ ok: true, messages: [] }));
+    on("GET", /files\.slack\.com\/a\.png/, () => new Response(new Uint8Array([1])));
+    on("PUT", /\/inputs$/, () => new Response(null, { status: 204 }));
+    expect(await prepare("abc123", undefined, "subscription", true)).toMatchObject({
+      mode: "redo",
+      head,
+      base: "nwhacks2027_dev",
+      branch: "hotfix/x-abc123",
+    });
+  });
+
   it("refuses an owner id that isn't a plain Slack user id", async () => {
     process.env.GITHUB_RUN_ID = "557";
     on("GET", /\/api\/tickets\/abc123$/, () => ticket({ auth: "subscription" }));
@@ -625,7 +661,7 @@ describe("publish", () => {
 
   // A bare remote holding the base and the bot's PR branch, and publish's checkout of the PR branch.
   // git's insteadOf sends publish's push to GitHub to the bare remote.
-  function prRemote() {
+  function prRemote(checkout = "hotfix/x-abc123") {
     const d = mkdtempSync(join(tmpdir(), "pr-"));
     const git = (cwd: string, ...a: string[]) =>
       execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], {
@@ -645,7 +681,7 @@ describe("publish", () => {
     git(d, "init", "-q", "--bare", remote);
     git(seed, "push", "-q", remote, "nwhacks2027_dev", "hotfix/x-abc123");
     const co = join(d, "checkout");
-    git(d, "clone", "-q", "-b", "hotfix/x-abc123", remote, co);
+    git(d, "clone", "-q", "-b", checkout, remote, co);
     vi.stubEnv("GIT_CONFIG_COUNT", "1");
     vi.stubEnv("GIT_CONFIG_KEY_0", `url.${remote}.insteadOf`);
     vi.stubEnv(
@@ -687,6 +723,75 @@ describe("publish", () => {
     expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
       state: "pr_open",
     });
+  });
+
+  it("puts a redo on a side branch off the latest base, for Push to the PR to swap in", async () => {
+    const { co, tip } = prRemote("nwhacks2027_dev");
+    const prHead = tip("hotfix/x-abc123");
+    const redoInputs = JSON.stringify({
+      mode: "redo",
+      base: "nwhacks2027_dev",
+      head: prHead,
+      hashes: [],
+    });
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: redoInputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+      result({
+        patch:
+          "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-one\n+three\n",
+      }),
+    );
+    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => [
+      { number: 5, html_url: PR },
+    ]);
+    on("GET", /api\.github\.com\/user$/, () => ({ id: 7, login: "hotfix-bot" }));
+    on("GET", /\/api\/settings\/push:abc123$/, () => new Response("none", { status: 404 }));
+    on("PUT", /\/api\/settings\/push:abc123$/, () => new Response(null, { status: 204 }));
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    await publish("abc123", co);
+
+    expect(tip("hotfix/x-abc123")).toBe(prHead);
+    const waiting = sent("PUT", /\/api\/settings\/push:abc123$/)[0]?.body as {
+      side: string;
+      commit: string;
+    };
+    // The head the watcher saw, not this checkout's: the latest base.
+    expect(waiting).toMatchObject({ head: prHead, force: true });
+    expect(waiting.side).toBe(`hotfix/abc123-redo-${waiting.commit.slice(0, 7)}`);
+    expect(tip(`${waiting.side}~1`)).toBe(tip("nwhacks2027_dev"));
+    const msg = sent("POST", /chat\.postMessage/).map(slackArgs)[0];
+    expect(msg?.blocks).toContain(`compare/nwhacks2027_dev...${waiting.side}`);
+    expect(msg?.blocks).toContain("push_followup");
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).at(-1)?.body).toMatchObject({
+      state: "pr_open",
+    });
+  });
+
+  it("sends a redo whose PR closed back to the ticket, pushing nothing", async () => {
+    const { co, tip } = prRemote("nwhacks2027_dev");
+    const redoInputs = JSON.stringify({ mode: "redo", base: "nwhacks2027_dev", hashes: [] });
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "running", branch: "hotfix/x-abc123", pr_number: 5, inputs: redoInputs }),
+    );
+    on("GET", /\/api\/tickets\/abc123\/result$/, () =>
+      result({
+        patch:
+          "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-one\n+three\n",
+      }),
+    );
+    on("GET", /api\.github\.com\/repos\/nwplus\/external-templates\/pulls\?head=/, () => []);
+    on("PATCH", /\/api\/tickets\/abc123$/, () => ticket());
+    const before = tip("hotfix/x-abc123");
+    await publish("abc123", co);
+    expect(sent("PATCH", /\/api\/tickets\/abc123$/).map((c) => c.body)).toEqual([
+      { state: "pr_open", error: "the PR isn't open anymore" },
+    ]);
+    expect(sent("POST", /chat\.postMessage/).map((c) => slackArgs(c).text)).toEqual([
+      "No new commit: the PR isn't open anymore.",
+    ]);
+    expect(tip("hotfix/x-abc123")).toBe(before);
   });
 
   it("never pushes an open PR's branch from a fix under pr_gate none", async () => {
@@ -1052,6 +1157,25 @@ describe("push to the PR", () => {
     expect(said()).toEqual(["Pushed to the PR."]);
   });
 
+  it("swaps a redo in for the PR's branch, only while the PR's head is the one it redid", async () => {
+    const redo = () => ({ ...waiting, force: true });
+    on("GET", /\/api\/settings\/push:abc123$/, redo);
+    on("DELETE", /\/api\/settings\/conflict:abc123$/, () => new Response(null, { status: 204 }));
+    setup(waiting.head, waiting.commit);
+    await pushFollowup("abc123");
+    expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))[0]?.body).toEqual({
+      sha: waiting.commit,
+      force: true,
+    });
+    expect(sent("DELETE", /\/api\/settings\/conflict:abc123$/)).toHaveLength(1);
+    routes = [];
+    on("GET", /\/api\/settings\/push:abc123$/, redo);
+    setup("b".repeat(40), waiting.commit);
+    await pushFollowup("abc123");
+    expect(sent("PATCH", git("refs/heads/hotfix/x-abc123"))).toHaveLength(1);
+    expect(said().at(-1)).toContain("the PR's branch moved");
+  });
+
   it("refuses when the PR's branch moved, or the side branch holds more than the bot's commit", async () => {
     setup("b".repeat(40), waiting.commit);
     await pushFollowup("abc123");
@@ -1065,6 +1189,45 @@ describe("push to the PR", () => {
       expect.stringContaining("the PR's branch moved"),
       expect.stringContaining("the side branch holds"),
     ]);
+  });
+});
+
+describe("redo", () => {
+  it("merges the PR's branch into the latest base, leaving only the real conflicts", () => {
+    const d = mkdtempSync(join(tmpdir(), "redo-"));
+    const git = (cwd: string, ...a: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], {
+        cwd,
+        encoding: "utf8",
+      });
+    const seed = join(d, "seed");
+    mkdirSync(join(seed, "src"), { recursive: true });
+    git(seed, "init", "-q", "-b", "nwhacks2027_dev");
+    writeFileSync(join(seed, "src/a.ts"), "one\n");
+    writeFileSync(join(seed, "src/b.ts"), "b\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "base");
+    git(seed, "checkout", "-qb", "hotfix/x-abc123");
+    writeFileSync(join(seed, "src/a.ts"), "two\n");
+    writeFileSync(join(seed, "src/b.ts"), "b, fixed\n");
+    git(seed, "commit", "-qam", "fix");
+    git(seed, "checkout", "-q", "nwhacks2027_dev");
+    writeFileSync(join(seed, "src/a.ts"), "uno\n");
+    git(seed, "commit", "-qam", "someone else's change");
+    const remote = join(d, "remote.git");
+    git(d, "init", "-q", "--bare", remote);
+    git(seed, "push", "-q", remote, "nwhacks2027_dev", "hotfix/x-abc123");
+    const co = join(d, "checkout");
+    git(d, "clone", "-q", "-b", "nwhacks2027_dev", remote, co);
+
+    expect(mergeForRedo(co, "hotfix/x-abc123", "nwhacks2027_dev")).toEqual(["src/a.ts"]);
+    const a = readFileSync(join(co, "src/a.ts"), "utf8");
+    expect(a).toContain("<<<<<<< HEAD");
+    expect(a).toContain("uno");
+    expect(a).toContain("two");
+    // The fix's other change came over without a conflict, and nothing got committed.
+    expect(readFileSync(join(co, "src/b.ts"), "utf8")).toBe("b, fixed\n");
+    expect(git(co, "rev-parse", "HEAD")).toBe(git(co, "rev-parse", "origin/nwhacks2027_dev"));
   });
 });
 
@@ -1182,6 +1345,47 @@ describe("load", () => {
 describe("watch", () => {
   const gh = (path: string) =>
     new RegExp(`api\\.github\\.com/repos/nwplus/external-templates${path}`);
+
+  it("says once per head when the PR conflicts, with the redo button, and forgets it once it clears", async () => {
+    const head = "a".repeat(40);
+    let pr: Record<string, unknown> = {
+      state: "open",
+      merged: false,
+      merge_commit_sha: null,
+      mergeable: false,
+      head: { sha: head },
+      base: { ref: "nwhacks2027_dev" },
+    };
+    let seen: unknown = null;
+    const key = /\/api\/settings\/conflict:abc123$/;
+    on("GET", /\/api\/tickets\/abc123$/, () =>
+      ticket({ state: "pr_open", pr_number: 9, preview_url: "https://p.web.app" }),
+    );
+    on("GET", gh("/pulls/9$"), () => pr);
+    on("GET", key, () => seen ?? new Response("none", { status: 404 }));
+    on("PUT", key, (c) => {
+      seen = c.body;
+      return new Response(null, { status: 204 });
+    });
+    on("DELETE", key, () => {
+      seen = null;
+      return new Response(null, { status: 204 });
+    });
+    on("GET", /\/api\/plans$/, () => ({ on: true, api: false }));
+    await watch("abc123");
+    await watch("abc123");
+    const posts = sent("POST", /chat\.postMessage/).map(slackArgs);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]?.text).toContain("This PR conflicts with nwhacks2027_dev now.");
+    expect(posts[0]?.text).toContain(
+      "https://github.com/nwplus/external-templates/pull/9/conflicts",
+    );
+    expect(posts[0]?.blocks).toContain("redo_subscription");
+    expect(seen).toEqual({ head });
+    pr = { ...pr, mergeable: true };
+    await watch("abc123");
+    expect(seen).toBeNull();
+  });
 
   it("keeps a merged fix merged when its deploy fails, says so once, and marks it live after a re-run", async () => {
     let t = ticket({ state: "merged", pr_number: 9, error: null });
@@ -1342,6 +1546,7 @@ describe("cleanup", () => {
     on("GET", gh(`/compare/nwhacks2027_dev\\.\\.\\.${branch}$`), compare);
     on("DELETE", gh(`/git/refs/heads/${branch}$`), () => new Response(null, { status: 204 }));
     on("DELETE", /\/api\/settings\/pr:abc123$/, () => new Response(null, { status: 204 }));
+    on("DELETE", /\/api\/settings\/conflict:abc123$/, () => new Response(null, { status: 204 }));
   };
 
   it("deletes a done ticket's branch when every commit on it is the bot's, and forgets it", async () => {

@@ -12,7 +12,13 @@ import { daily } from "./digest.ts";
 import type { Dispatch } from "./github.ts";
 import { grantRoutes, type OidcConfig, type ProxyConfig } from "./grants.ts";
 import { isMember, type Slack, safeEqual, verifyGithub, verifySlack } from "./slack.ts";
-import { type Store, TICKET_FIELDS, type Ticket, type TicketPatch } from "./store.ts";
+import {
+  type PressKind,
+  type Store,
+  TICKET_FIELDS,
+  type Ticket,
+  type TicketPatch,
+} from "./store.ts";
 
 export type Deps = {
   store: Store;
@@ -532,6 +538,14 @@ async function onPlanButton(
     await d.store.deleteSetting(`followup_pending:${t.id}`);
     return note(d, t, `<@${p.user.id}> started the follow-up on their Claude plan.`);
   }
+  // The watcher saw the PR conflict and kept its head, which the redo builds on.
+  if (action.action_id === "redo_subscription") {
+    if (t.state !== "pr_open" || !(await d.store.getSetting(`conflict:${t.id}`)))
+      return reply("This PR has no conflict to redo.");
+    await d.store.addPress({ ticket: t.id, user: p.user.id, kind: "redo" });
+    await d.dispatch("redo", { ticket_id: t.id, target: target.id, auth: "subscription" });
+    return note(d, t, `<@${p.user.id}> started a redo on the latest base, on their Claude plan.`);
+  }
   const waiting = t.state === "queued" && !t.dispatched_at;
   if (!waiting && !canMove(t.state, "queued"))
     return reply(`This ticket is ${t.state}, so there's nothing to start.`);
@@ -548,9 +562,8 @@ async function onButton(d: Deps, p: Interaction, reply: (text: string) => Promis
   if (!(await allowed(d, p))) return reply(NOT_MEMBER);
   const action = p.actions?.[0];
   if (!action) return;
-  if (action.action_id === "fix_subscription" || action.action_id === "followup_subscription") {
+  if (["fix_subscription", "followup_subscription", "redo_subscription"].includes(action.action_id))
     return onPlanButton(d, p, action, reply);
-  }
   const t = await d.store.getTicket(action.value);
   const target = t && targetOf(d, t);
   if (!t || !target) return reply("That ticket is gone.");
@@ -784,7 +797,8 @@ export async function tick(d: Deps, now = new Date()) {
 }
 
 // What a job holding the API secret may read and write. Never gh_token, the JWKS or pause state.
-const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr):[a-z0-9]{6})$/;
+const SETTINGS = /^(frames:[a-z0-9-]+|figma:[a-z0-9-]+:[a-z0-9-]+|(push|pr|conflict):[a-z0-9]{6})$/;
+const isPressKind = (k?: string): k is PressKind => k === "fix" || k === "followup" || k === "redo";
 const LEASES = /^figma-render:[a-z0-9-]+$/;
 
 export function createApp(d: Deps) {
@@ -952,7 +966,7 @@ export function createApp(d: Deps) {
   api.post("/tickets/:id/claim-press", async (c) => {
     const t = await d.store.getTicket(c.req.param("id"));
     const { run_id, kind } = await c.req.json<{ run_id?: string; kind?: string }>();
-    if (t?.auth !== "subscription" || !run_id || (kind !== "fix" && kind !== "followup")) {
+    if (t?.auth !== "subscription" || !run_id || !isPressKind(kind)) {
       return c.text("no press", 409);
     }
     const since = new Date(Date.now() - 3_600_000).toISOString();

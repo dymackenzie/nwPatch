@@ -28,6 +28,10 @@ GitHub turns off scheduled workflows after 60 days without repo activity. At eac
 
 Once a ticket is merged, live or closed, the watch workflow's cleanup job deletes its branch on the target repo, and any follow-up side branch nobody pushed. It only deletes a branch whose commits are all the bot's (a merge from the base doesn't count), so a branch someone else committed to stays until they delete it. On the PAT fallback the bot commits as the PAT's owner with their GitHub noreply address, so that person's own commits made with the same address count as the bot's.
 
+## When a PR conflicts
+
+When GitHub says a bot PR conflicts with its base, the watcher says so once in the thread, with a link to GitHub's conflict editor and, with plans connected, Redo it with my Claude plan. Small conflicts are quickest in GitHub's editor. A redo merges the PR's branch into the latest base, has the agent resolve the conflicts and check the fix again (after shots only), and puts the result on a side branch. A lead reads that diff and presses Push to the PR, which replaces the PR's branch with it, but only if nobody pushed to the PR since the conflict was spotted. Anyone's commits on the PR stay in the redo's content, folded into the bot's one commit. A redo that fails, or leaves conflict markers in, changes nothing and leaves the ticket on its PR.
+
 ## Refresh the frame pack
 
 Only `frames.yml` calls Figma's render endpoints, under a Worker lease so two never overlap. A design check that wants fresher frames asks the Worker, which starts at most one refresh an hour, and that refresh only renders if the Figma file changed. To force it: `/hotfix frames refresh` (leads, once an hour), then `/hotfix frames` to check the labels. On a rate limit the bot waits out Retry-After twice, then keeps the last pack and says so in the frames thread. Without a token, export FINAL FOR DEV's frames at 1x and post them in the pinned thread; the newest file with a name wins, and `frame_pack.labels` overrides a label.

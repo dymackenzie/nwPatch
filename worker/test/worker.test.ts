@@ -1967,6 +1967,22 @@ describe("fixes on a lead's own Claude plan", () => {
     expect(await (await claim("r9", "followup")).json()).toEqual({ owner: OWNER });
   });
 
+  it("redoes a conflicting PR on a connected lead's press, once the watcher saw the conflict", async () => {
+    const { s, t, click, claim, replies, dispatched } = await setup("queued", "subscription");
+    await s.updateTicket(t.id, { state: "running" });
+    await s.updateTicket(t.id, { state: "pr_open" });
+    await click(OWNER, "redo_subscription");
+    expect(replies.at(-1)).toBe("This PR has no conflict to redo.");
+    await s.setSetting(`conflict:${t.id}`, JSON.stringify({ head: "a".repeat(40) }));
+    await click(LEAD, "redo_subscription");
+    expect(dispatched).toEqual([]);
+    await click(OWNER, "redo_subscription");
+    expect(dispatched).toEqual([
+      { type: "redo", payload: { ticket_id: t.id, target: T, auth: "subscription" } },
+    ]);
+    expect(await (await claim("r10", "redo")).json()).toEqual({ owner: OWNER });
+  });
+
   it("waits with the plan button when the API path can't run", async () => {
     const { s, t, deps, calls, dispatched } = await setup("queued");
     deps.secrets.anthropic = "";
