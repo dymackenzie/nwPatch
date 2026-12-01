@@ -277,22 +277,21 @@ jobs:
           scripts/agent-sandbox.sh "$AGENT_USER" "$RUNNER_TEMP/egress-hosts"
           sudo mkdir -p /tmp/hotfix-agent-tmp
           sudo chown -R "$AGENT_USER" target "$REPORT" /tmp/hotfix-agent-tmp
+      # A step's env can't change RUNNER_TEMP (GitHub keeps its own), and the agent user can't use the
+      # runner's, so sudo sets the agent's own temp folder for the command.
       - name: Agent, as the agent user
         env:
           HOTFIX_AUTH: subscription
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           HOTFIX_BUILD_ENV: ${{ vars[needs.prepare.outputs.build_env] }}
-          RUNNER_TEMP: /tmp/hotfix-agent-tmp
         run: |
-          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,RUNNER_TEMP,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,HOTFIX_BUILD_ENV,CLAUDE_CODE_OAUTH_TOKEN \
-            node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH,HOTFIX_AUTH,HOTFIX_BUILD_ENV,CLAUDE_CODE_OAUTH_TOKEN \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts agent "$REPORT" "$GITHUB_WORKSPACE/target"
       # The gate runs the target's lint and tests, and git on a tree the agent wrote, so it runs as that user too.
       - name: Gate, as the agent user
-        env:
-          RUNNER_TEMP: /tmp/hotfix-agent-tmp
         run: |
-          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,RUNNER_TEMP,PLAYWRIGHT_BROWSERS_PATH \
-            node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
+          sudo -n -H -u "$AGENT_USER" --preserve-env=PATH,CI,PLAYWRIGHT_BROWSERS_PATH \
+            RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts gate "$REPORT" "$GITHUB_WORKSPACE/target"
       - name: Screenshots and the result, through the Worker
         if: always()
         run: node jobs/src/fix.ts send "$REPORT"

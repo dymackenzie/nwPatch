@@ -6,7 +6,7 @@ Build order 1 to 4 is written. Steps 1 and 3 are tested locally. Steps 2 and 4 a
 
 Checked on Nov 30: the Worker deployed on Nov 27 has the plan-only code, D1 is migrated, GitHub's main matches, and triage made and posted 3 tickets on Nov 27 (all closed since). No fix has run yet, so everything from the plan button on is untested.
 
-Push the Nov 30 changes first (jobs and the playbook only, no Worker deploy): a run that commits nothing posts the agent's note, and a report about something other than the site gets a one-line reply.
+Steps 1 and 2 passed on Nov 30 (ticket kf32dv). Step 3 stopped at once with EACCES on the grant (Me, item 6). Once that fix is pushed, press Fix with my Claude plan on kf32dv again.
 
 Without the App there are no webhooks, so the watcher (PR opened, preview, merge, deploy) only runs on GitHub's cron, and that has fired every 5 to 11 hours since Nov 27. Until that's fixed, run `gh workflow run watch -R dymackenzie/nwPatch` after each GitHub step.
 
@@ -49,5 +49,5 @@ Also open: every reply on an open fix still starts a full agent run (only the em
 4. On the first real fix run, confirm GitHub's OIDC claims match what the Worker checks (workflow_ref, job_workflow_ref, runner_environment) and that the agent's calls go through /anthropic.
 4. Optional: an Actions-side digest if the account's cron triggers are taken (runbook).
 5. Triage on msg 18 is fixed (now a duplicate of msg 17's navbar ticket); keep an eye on short screenshot replies in real nwHacks QA.
-6. The plan path's user and egress setup was tested in Docker (Ubuntu 24.04, dummy token). Not yet on a real GitHub runner: check that the agent user can run pnpm, Playwright and claude from the paths the job sets up, and that the Firebase hosts in `egress` are enough for the build.
+6. The plan path's user and egress setup was tested in Docker (Ubuntu 24.04, dummy token). The first real run showed what Docker couldn't: GitHub ignores a step's env for RUNNER_TEMP, so the agent user looked for the grant in the runner's own temp folder. sudo now sets it. Still not seen on a real runner: the agent user running pnpm, Playwright and claude (sudo keeps the runner's PATH, checked in Docker), and whether the Firebase hosts in `egress` are enough for the build.
 7. If you want it: start the watcher from the Worker's 5-minute cron while a ticket has a branch, so QA doesn't wait on GitHub's cron or the App's webhooks.

@@ -187,6 +187,39 @@ describe("workflow secrets", () => {
     expect(caching(poisoned)).toEqual(["publish"]);
   });
 
+  // GitHub keeps its own value for these whatever a workflow's env says (GITHUB_TOKEN is just a
+  // name), so the plan job's agent user once looked for the grant in the runner's temp folder.
+  it("sets none of GitHub's own RUNNER_ or GITHUB_ variables in an env", () => {
+    const own = /^RUNNER_|^GITHUB_(?!TOKEN$)/;
+    const set = workflows.flatMap(({ file, wf }) =>
+      [
+        wf.env,
+        ...Object.values(wf.jobs).flatMap((job) => [
+          job.env,
+          ...((job.steps as { env?: unknown }[] | undefined) ?? []).map((s) => s.env),
+        ]),
+      ].flatMap((env) =>
+        Object.keys((env as object | undefined) ?? {})
+          .filter((k) => own.test(k))
+          .map((k) => `${file}: ${k}`),
+      ),
+    );
+    expect(set).toEqual([]);
+  });
+
+  it("gives the agent user its own temp folder through sudo", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const runs = ((ticket.jobs[PLAN_JOB]?.steps as { run?: string }[]) ?? [])
+      .map((s) => s.run ?? "")
+      .filter((r) => r.includes('-u "$AGENT_USER"'));
+    expect(runs).toHaveLength(2);
+    for (const r of runs) {
+      expect(r).toContain("RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts");
+      // Preserving it would hand over the runner's folder, where the grant is.
+      expect(r.match(/--preserve-env=(\S+)/)?.[1]).not.toMatch(/RUNNER_TEMP/);
+    }
+  });
+
   it("never triggers on pull_request_target, and the job workflows only on dispatch or schedule", () => {
     for (const { file, wf } of workflows) {
       const on = Object.keys(typeof wf.on === "string" ? { [wf.on]: null } : (wf.on as object));
