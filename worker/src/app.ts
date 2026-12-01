@@ -735,7 +735,8 @@ async function githubHook(d: Deps, event: string, p: Record<string, unknown>) {
 }
 
 // Every 5 minutes: fail jobs past their time limit, resend lost dispatches, drain the queue and
-// waiting follow-ups. Once a day at 17:00 UTC (9am in Vancouver): the digest and the token reminder.
+// waiting follow-ups, and start the watcher while a fix is out. Once a day at 17:00 UTC (9am in
+// Vancouver): the digest and the token reminder.
 export async function tick(d: Deps, now = new Date()) {
   const ago = (ms: number) => new Date(now.getTime() - ms).toISOString();
   for (const t of await d.store.staleRunning(ago(70 * 60_000))) {
@@ -761,6 +762,10 @@ export async function tick(d: Deps, now = new Date()) {
     }
     await drainQueue(d, target);
     for (const t of open) if (t.state === "pr_open") await tryFollowup(d, t);
+    // While a fix is out (its branch pushed, its PR open, or merged and waiting on the deploy), the
+    // watcher runs from here: without the App there are no webhooks, and GitHub's cron runs late.
+    if (open.some((t) => t.state === "pr_open" || t.state === "merged"))
+      await d.dispatch("watch", { target: target.id });
   }
   const day = now.toISOString().slice(0, 10);
   if (now.getUTCHours() === 17 && (await d.store.getSetting("daily_at")) !== day) {

@@ -22,7 +22,7 @@ What the sandbox does and doesn't stop: it stops sudo, reading other processes, 
 
 ## Re-enable the watcher's cron
 
-GitHub turns off scheduled workflows after 60 days without repo activity. At each launch, open Actions, `watch`, and enable it if it says it's disabled. Webhooks drive the watcher anyway; the cron is the backstop for missed ones. To check one ticket by hand: Run workflow with its id.
+GitHub turns off scheduled workflows after 60 days without repo activity. At each launch, open Actions, `watch`, and enable it if it says it's disabled. The Worker starts the watcher every 5 minutes while a fix is out (and the App's webhooks, once installed), so the cron is only the backstop. To check one ticket by hand: Run workflow with its id.
 
 ## Refresh the frame pack
 

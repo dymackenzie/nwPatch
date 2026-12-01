@@ -1,7 +1,8 @@
 name: watch
 
-# Webhooks from the GitHub App drive this (preview comments, merges, deploys). The cron is only a
-# backstop: scheduled runs can start late, and switch off after 60 days without repo activity.
+# The Worker starts this every 5 minutes while a fix is out, and the GitHub App's webhooks (once
+# installed) on preview comments, merges and deploys. The cron is only a backstop: scheduled runs
+# can start late, and switch off after 60 days without repo activity.
 # Every run checks all of a target's open PRs, so runs share one queue and a dropped one loses nothing.
 on:
   repository_dispatch:

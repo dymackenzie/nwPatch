@@ -8,7 +8,7 @@ Checked on Nov 30: the Worker deployed on Nov 27 has the plan-only code, D1 is m
 
 Steps 1 to 3 passed on Nov 30 (ticket kf32dv, PR #736), after the grant fix (Me, item 6). Step 4: the watcher never linked #736, because only the App's webhook gave a ticket its PR number. The watcher now looks the PR up by the bot's branch; push that, then run the watcher.
 
-Without the App there are no webhooks, so the watcher (PR opened, preview, merge, deploy) only runs on GitHub's cron, and that has fired every 5 to 11 hours since Nov 27. Until that's fixed, run `gh workflow run watch -R dymackenzie/nwPatch` after each GitHub step.
+Without the App there are no webhooks, and GitHub's cron for the watcher (PR opened, preview, merge, deploy) has fired every 5 to 11 hours since Nov 27. Once the Worker is deployed with the Dec 1 change, it starts the watcher every 5 minutes while a fix is out. Until then, run `gh workflow run watch -R dymackenzie/nwPatch` after each GitHub step.
 
 1. Post a small known bug with a screenshot in #nwhacks-qa. Expect eyes, then a ticket in #nwhacks-hotfix with only Not a bug and Fix with my Claude plan.
 2. Another lead presses the plan button: "Connect your Claude plan first".
@@ -50,4 +50,4 @@ Also open: every reply on an open fix still starts a full agent run (only the em
 4. Optional: an Actions-side digest if the account's cron triggers are taken (runbook).
 5. Triage on msg 18 is fixed (now a duplicate of msg 17's navbar ticket); keep an eye on short screenshot replies in real nwHacks QA.
 6. The plan path's user and egress setup was tested in Docker (Ubuntu 24.04, dummy token). The first real run showed what Docker couldn't: GitHub ignores a step's env for RUNNER_TEMP, so the agent user looked for the grant in the runner's own temp folder. sudo now sets it. Still not seen on a real runner: the agent user running pnpm, Playwright and claude (sudo keeps the runner's PATH, checked in Docker), and whether the Firebase hosts in `egress` are enough for the build.
-7. If you want it: start the watcher from the Worker's 5-minute cron while a ticket has a branch, so QA doesn't wait on GitHub's cron or the App's webhooks.
+7. Done Dec 1: the Worker's cron starts the watcher every 5 minutes while a ticket is pr_open or merged. Check after the deploy that a watch run shows up in Actions every 5 minutes while kf32dv is open.

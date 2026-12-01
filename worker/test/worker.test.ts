@@ -1021,6 +1021,30 @@ describe("fixes off (risk never)", () => {
 });
 
 describe("queue and cron", () => {
+  it("starts the watcher every tick while a fix is out, and not otherwise", async () => {
+    const s = store();
+    const { deps, dispatched } = makeDeps(s);
+    const watches = () => dispatched.filter((x) => x.type === "watch");
+    await newTicket(s, { ...base, message_id: "m1", state: "routed" });
+    await tick(deps);
+    expect(watches()).toEqual([]);
+    // Pushed under pr_gate none, no PR yet: the watcher is what finds the one a lead opens.
+    const t = await newTicket(s, {
+      ...base,
+      message_id: "m2",
+      state: "pr_open",
+      branch: "hotfix/x-abc123",
+    });
+    await tick(deps);
+    expect(watches()).toEqual([{ type: "watch", payload: { target: T } }]);
+    await s.updateTicket(t.id, { state: "merged", pr_number: 5 });
+    await tick(deps);
+    expect(watches()).toHaveLength(2);
+    await s.updateTicket(t.id, { state: "live" });
+    await tick(deps);
+    expect(watches()).toHaveLength(2);
+  });
+
   it("counts the budget's day in Vancouver, so it resets at local midnight", () => {
     // BC stays on daylight time from 2026, so its midnight is 07:00 UTC all year.
     expect(today(new Date("2026-11-27T06:59:00Z"))).toBe("2026-11-26");

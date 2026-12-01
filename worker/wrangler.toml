@@ -25,8 +25,9 @@ database_name = "hotfix-bot"
 database_id = "184a3bdf-0ea8-41b8-8bf2-9b6418d88659"
 migrations_dir = "migrations"
 
-# One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches and drains the queue,
-# and once a day at 17:00 UTC (9am in Vancouver) it posts the digest and the Figma token reminder.
+# One trigger: every 5 minutes it fails stuck jobs, resends lost dispatches, drains the queue and
+# starts the watcher while a fix is out, and once a day at 17:00 UTC (9am in Vancouver) it posts the
+# digest and the Figma token reminder.
 [triggers]
 crons = ["*/5 * * * *"]
 
