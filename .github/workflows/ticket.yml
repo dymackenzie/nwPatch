@@ -191,9 +191,12 @@ jobs:
         with:
           node-version-file: .node-version
       - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
+      # Claude Code runs the agent's shell in its sandbox (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, so the
+      # grant stays out of it), which needs bubblewrap and socat. Without them no command runs.
       - run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          sudo apt-get install -y --no-install-recommends bubblewrap socat > /dev/null
       # First, before anything runs target code: this run's one grant goes to this ticket.
       - name: Grant and inputs
         run: node jobs/src/fix.ts fetch "$TICKET_ID" "$REPORT"
@@ -252,11 +255,14 @@ jobs:
         with:
           node-version-file: .node-version
       - run: pnpm install --frozen-lockfile --filter @nwplus/hotfix-jobs...
+      # bubblewrap and socat: Claude Code's sandbox for the agent's shell, which keeps the plan token
+      # out of it (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB). Without them no command runs.
       - name: Tools the agent user can reach
         run: |
           sudo mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && sudo chown "$USER" "$PLAYWRIGHT_BROWSERS_PATH"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pnpm --filter @nwplus/hotfix-jobs exec playwright install --with-deps chromium webkit
+          sudo apt-get install -y --no-install-recommends bubblewrap socat > /dev/null
           npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "pnpm@11.28.11" > /dev/null
           chmod o+x "$HOME" "$HOME/work" "$GITHUB_WORKSPACE/.."
       - name: Grant and inputs

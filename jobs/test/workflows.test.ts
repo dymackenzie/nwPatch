@@ -222,6 +222,18 @@ describe("workflow secrets", () => {
     }
   });
 
+  // agentEnv sets CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, so Claude Code runs every shell command in its
+  // sandbox, which needs both. Without them the agent can't run a single command.
+  it("installs the sandbox tools for the agent's shell wherever the agent runs", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    const agents = Object.entries(ticket.jobs).filter(([, job]) =>
+      /fix\.ts\s+agent\b/.test(JSON.stringify(job)),
+    );
+    expect(agents.map(([name]) => name).sort()).toEqual(["fix", "fix-subscription"]);
+    for (const [, job] of agents)
+      expect(JSON.stringify(job)).toMatch(/apt-get install[^"]*\bbubblewrap socat\b/);
+  });
+
   // The watcher opens preview pages in a browser, so its token can't write the target's code.
   it("deletes the bot's branches from a job of their own, never from the watcher", () => {
     const watch = workflows.find((w) => w.file === "watch.yml")?.wf as Workflow;
