@@ -58,7 +58,7 @@ areas:
       owner: U08QV6CJBGB   # Mackenzie for now
     design:                  # reporters post screenshots, not frames, so the bot looks frames up here
       frame_pack:              # 1x PNGs of the file's FINAL FOR DEV page, kept in one pinned thread
-        slack_thread: SLACK_TS_TBD
+        slack_thread: "1796176525.099519"   # pinned "Frame pack" post in #nwhacks-hotfix
         labels: {}             # overrides only; the bot labels each file itself (desktop-page, phone-page, or a state such as navbar-hover-desktop)
         uploaders:             # designers who may add frames to the pack
           - U08QPTCQSFP   # Elaine
@@ -66,4 +66,5 @@ areas:
           - U060AS07MB9   # Anna
           - U09L859D3CH   # Sarah
           - U071P1Z2CAH   # Angela
+          - U08QV6CJBGB   # Mackenzie
       figma: { file: FIGMA_FILE_KEY_TBD, page: FINAL_FOR_DEV_NODE_ID_TBD, token_expires: TBD }   # with FIGMA_TOKEN set, the bot keeps the frame pack itself
