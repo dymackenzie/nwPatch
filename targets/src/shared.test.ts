@@ -1,5 +1,37 @@
 import { describe, expect, it } from "vitest";
-import { canMove, isState, OPEN_STATES, STATES, slackDecode, slackText } from "./shared.ts";
+import {
+  canMove,
+  isState,
+  OPEN_STATES,
+  pingOwners,
+  planButton,
+  redoButton,
+  STATES,
+  slackDecode,
+  slackText,
+} from "./shared.ts";
+
+describe("pingOwners", () => {
+  const actions = (...elements: unknown[]) => [{ type: "actions", elements }];
+
+  it("mentions the plan owners on a post only they can act on", () => {
+    const out = pingOwners("Stopped.", actions(redoButton("abc123")), ["U0OWNER001", "U0OWNER002"]);
+    const ping = "<@U0OWNER001> <@U0OWNER002>, this waits for your Claude plan.";
+    expect(out.text).toBe(`${ping} Stopped.`);
+    expect(out.blocks?.at(-1)).toEqual({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: ping }],
+    });
+  });
+
+  it("leaves every other post alone, and skips ids that aren't Slack users", () => {
+    const other = actions({ type: "button", action_id: "open_pr" });
+    expect(pingOwners("Hi", other, ["U0OWNER001"])).toEqual({ text: "Hi", blocks: other });
+    expect(pingOwners("Hi", undefined, ["U0OWNER001"])).toEqual({ text: "Hi", blocks: undefined });
+    const plan = actions(planButton("abc123"));
+    expect(pingOwners("Hi", plan, ["<!channel>", ""])).toEqual({ text: "Hi", blocks: plan });
+  });
+});
 
 describe("ticket state machine", () => {
   it("walks the happy path for a site bug", () => {

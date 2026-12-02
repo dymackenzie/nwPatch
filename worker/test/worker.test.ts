@@ -1989,18 +1989,34 @@ describe("fixes on a lead's own Claude plan", () => {
     await drainQueue(deps, target);
     expect(dispatched).toEqual([]);
     expect((await s.getTicket(t.id))?.state).toBe("routed");
-    expect(
-      calls.some((c) => JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan")),
-    ).toBe(true);
+    const waiting = calls.find((c) =>
+      JSON.stringify(c.args.blocks ?? "").includes("Fix with my Claude plan"),
+    );
+    // Only they can press it, so the owners get pinged and can mute the channel.
+    expect(waiting?.args.text).toMatch(
+      new RegExp(`^<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan\\. `),
+    );
   });
 
-  it("tells the jobs whether the plan buttons are on, and whether the Worker holds a key", async () => {
+  it("tells the jobs whether the plan buttons are on, who has them, and whether the Worker holds a key", async () => {
     const { app, deps } = await setup();
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: true, api: true });
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({
+      on: true,
+      api: true,
+      owners: [OWNER, OWNER2],
+    });
     deps.planOwners = [];
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: false, api: true });
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({
+      on: false,
+      api: true,
+      owners: [],
+    });
     deps.secrets.anthropic = "";
-    expect(await (await app.fetch(api("/plans"))).json()).toEqual({ on: false, api: false });
+    expect(await (await app.fetch(api("/plans"))).json()).toEqual({
+      on: false,
+      api: false,
+      owners: [],
+    });
   });
 
   it("leaves Retry off a stopped note without a key, and keeps the plan button", async () => {
@@ -2009,7 +2025,7 @@ describe("fixes on a lead's own Claude plan", () => {
     const body = JSON.stringify({ state: "failed", error: "the agent stopped" });
     await app.fetch(api(`/tickets/${t.id}`, { method: "PATCH", body }));
     await settle();
-    const stopped = calls.find((c) => String(c.args.text).startsWith("This one stopped"));
+    const stopped = calls.find((c) => String(c.args.text).includes("This one stopped"));
     const blocks = JSON.stringify(stopped?.args.blocks);
     expect(blocks).toContain("fix_subscription");
     expect(blocks).not.toContain('"retry"');
@@ -2023,7 +2039,7 @@ describe("fixes on a lead's own Claude plan", () => {
     expect((await s.getTicket(t.id))?.state).toBe("routed");
     const notes = calls.filter((c) => c.method === "chat.postMessage");
     expect(notes.map((c) => c.args.text)).toEqual([
-      "Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.",
+      `<@${OWNER}> <@${OWNER2}>, this waits for your Claude plan. Fixes only run on a lead's Claude plan right now, so this waits for Fix with my Claude plan.`,
     ]);
     expect(JSON.stringify(notes[0]?.args.blocks)).toContain("fix_subscription");
   });

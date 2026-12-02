@@ -1371,11 +1371,13 @@ describe("watch", () => {
       seen = null;
       return new Response(null, { status: 204 });
     });
-    on("GET", /\/api\/plans$/, () => ({ on: true, api: false }));
+    on("GET", /\/api\/plans$/, () => ({ on: true, api: false, owners: ["U08QV6CJBGB"] }));
     await watch("abc123");
     await watch("abc123");
     const posts = sent("POST", /chat\.postMessage/).map(slackArgs);
     expect(posts).toHaveLength(1);
+    // Only the plan's owner can press Redo, so the post pings them.
+    expect(posts[0]?.text).toMatch(/^<@U08QV6CJBGB>, this waits for your Claude plan\. /);
     expect(posts[0]?.text).toContain("This PR conflicts with nwhacks2027_dev now.");
     expect(posts[0]?.text).toContain(
       "https://github.com/nwplus/external-templates/pull/9/conflicts",

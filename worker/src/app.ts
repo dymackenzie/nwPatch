@@ -4,6 +4,7 @@ import {
   canMove,
   isState,
   OPEN_STATES,
+  pingOwners,
   slackText,
   ticketBlocks,
 } from "@nwplus/hotfix-targets/shared";
@@ -131,7 +132,11 @@ async function intake(
 
 const note = (d: Deps, t: Ticket, text: string, blocks?: unknown[]) =>
   t.channel && t.thread_ts
-    ? d.slack.call("chat.postMessage", { channel: t.channel, thread_ts: t.thread_ts, text, blocks })
+    ? d.slack.call("chat.postMessage", {
+        channel: t.channel,
+        thread_ts: t.thread_ts,
+        ...pingOwners(text, blocks, d.planOwners),
+      })
     : Promise.resolve();
 
 const button = (text: string, action_id: string, value: string) => ({
@@ -976,9 +981,11 @@ export function createApp(d: Deps) {
     return c.json({ owner });
   });
 
-  // For the jobs that post tickets: whether the plan buttons are on, and whether the Worker holds
-  // the agent's key (api), which Fix it anyway and Retry run on.
-  api.get("/plans", (c) => c.json({ on: d.planOwners.length > 0, api: !!d.secrets.anthropic }));
+  // For the jobs that post tickets: whether the plan buttons are on and whose they are (they get
+  // pinged), and whether the Worker holds the agent's key (api), which Fix it anyway and Retry run on.
+  api.get("/plans", (c) =>
+    c.json({ on: d.planOwners.length > 0, api: !!d.secrets.anthropic, owners: d.planOwners }),
+  );
 
   api.get("/state/:target", async (c) => {
     const id = c.req.param("target");

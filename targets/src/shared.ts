@@ -113,6 +113,24 @@ export const planButton = (id: string) => button("Fix with my Claude plan", "fix
 export const redoButton = (id: string) =>
   button("Redo it with my Claude plan", "redo_subscription", id);
 
+// Only a connected plan's owner can press these, so a post with one pings them. They can mute the
+// hotfix channel and still hear when it waits on them.
+const PLAN_ONLY = ["fix_subscription", "followup_subscription", "redo_subscription"];
+export const hasPlanButton = (blocks: unknown[] = []) =>
+  (blocks as { elements?: { action_id?: string }[] }[]).some((b) =>
+    b.elements?.some((e) => PLAN_ONLY.includes(e.action_id ?? "")),
+  );
+
+export function pingOwners(text: string, blocks: unknown[] | undefined, owners: string[]) {
+  const ids = owners.filter((id) => /^U[A-Z0-9]{8,12}$/.test(id));
+  if (!ids.length || !hasPlanButton(blocks)) return { text, blocks };
+  const ping = `${ids.map((id) => `<@${id}>`).join(" ")}, this waits for your Claude plan.`;
+  return {
+    text: `${ping} ${text}`,
+    blocks: [...(blocks ?? []), { type: "context", elements: [{ type: "mrkdwn", text: ping }] }],
+  };
+}
+
 // A ticket's post: made by triage, and redrawn by the Worker once the ticket is done (its state then
 // has no buttons). extra lines are the bot's own text (already escaped where they quote anything).
 // plan: add the button a lead with a connected Claude plan presses to run the fix on it.

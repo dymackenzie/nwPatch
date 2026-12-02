@@ -1,4 +1,5 @@
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { hasPlanButton, pingOwners } from "@nwplus/hotfix-targets/shared";
 
 export function need(name: string) {
   const v = process.env[name];
@@ -127,20 +128,24 @@ export async function github<T = unknown>(
   return (res.status === 204 ? null : await res.json()) as T;
 }
 
-export const post = (
+export async function post(
   channel: string,
   thread: string | null,
   text: string,
   blocks?: unknown[],
   extra: Record<string, unknown> = {},
-) =>
-  slack<{ ts: string }>("chat.postMessage", {
+) {
+  // A failed lookup only skips the ping, never the post.
+  const owners = hasPlanButton(blocks)
+    ? ((await api<{ owners?: string[] }>("/plans").catch(() => null))?.owners ?? [])
+    : [];
+  return slack<{ ts: string }>("chat.postMessage", {
     channel,
     thread_ts: thread ?? undefined,
-    text,
-    blocks,
+    ...pingOwners(text, blocks, owners),
     ...extra,
   });
+}
 
 export async function react(channel: string, ts: string, name: string, on = true) {
   try {
