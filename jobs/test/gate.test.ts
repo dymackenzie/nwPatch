@@ -212,6 +212,7 @@ describe("job plumbing", () => {
       HOME: "/home/x",
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
       NEXT_TELEMETRY_DISABLED: "1",
+      HOTFIX_AGENT_SHELL: "1",
       NEXT_PUBLIC_FIREBASE_PROJECT_ID: "demo",
     });
     // In Actions the value arrives as HOTFIX_BUILD_ENV, and the agent talks to the Worker with its grant.

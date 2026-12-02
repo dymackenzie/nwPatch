@@ -18,7 +18,7 @@ const allowedIn = (job: string, def: Record<string, unknown>) =>
 
 // The agent step, the gate (it runs the target's lint and tests), or Claude Code itself.
 const RUNS_UNTRUSTED = [
-  /fix\.ts\s+(agent|gate)\b/,
+  /fix\.ts\s+(agent|gate|install)\b/,
   /@anthropic-ai\/claude-code/,
   /\bclaude\s+-p\b/,
 ];
@@ -214,7 +214,7 @@ describe("workflow secrets", () => {
     const runs = ((ticket.jobs[PLAN_JOB]?.steps as { run?: string }[]) ?? [])
       .map((s) => s.run ?? "")
       .filter((r) => r.includes('-u "$AGENT_USER"'));
-    expect(runs).toHaveLength(2);
+    expect(runs).toHaveLength(3);
     for (const r of runs) {
       expect(r).toContain("RUNNER_TEMP=/tmp/hotfix-agent-tmp node jobs/src/fix.ts");
       // Preserving it would hand over the runner's folder, where the grant is.
@@ -232,6 +232,21 @@ describe("workflow secrets", () => {
     expect(agents.map(([name]) => name).sort()).toEqual(["fix", "fix-subscription"]);
     for (const [, job] of agents)
       expect(JSON.stringify(job)).toMatch(/apt-get install[^"]*\bbubblewrap socat\b/);
+  });
+
+  // Inside that sandbox the home folder is read-only, so the target's packages go in first, from a
+  // step of their own: as the agent user on a plan run, and never next to the plan token.
+  it("installs the target's packages before the agent, in a step without the plan token", () => {
+    const ticket = workflows.find((w) => w.file === "ticket.yml")?.wf as Workflow;
+    for (const name of ["fix", "fix-subscription"]) {
+      const steps = (ticket.jobs[name]?.steps ?? []) as { run?: string; env?: object }[];
+      const at = (re: RegExp) => steps.findIndex((s) => re.test(s.run ?? ""));
+      const install = at(/fix\.ts install\b/);
+      expect(install).toBeGreaterThan(-1);
+      expect(install).toBeLessThan(at(/fix\.ts agent\b/));
+      expect(JSON.stringify(steps[install])).not.toContain(PLAN_TOKEN);
+      if (name === PLAN_JOB) expect(steps[install]?.run).toContain('-u "$AGENT_USER"');
+    }
   });
 
   // The watcher opens preview pages in a browser, so its token can't write the target's code.

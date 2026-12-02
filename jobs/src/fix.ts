@@ -571,12 +571,32 @@ if (import.meta.main) {
     console.log(
       `fetched ${job.images.length} images${job.frame ? ` and the ${job.frame.label} frame` : ""}`,
     );
-  } else if ((cmd === "agent" || cmd === "gate" || cmd === "send") && a && (b || cmd === "send")) {
+  } else if (
+    ["agent", "gate", "send", "install"].includes(cmd ?? "") &&
+    a &&
+    (b || cmd === "send")
+  ) {
     const dir = a;
     const job = readJson<Job>(join(dir, "job.json"));
     const target = getTarget(job.ticket.target);
     const area = target.areas.find((x) => x.id === job.ticket.area) ?? (target.areas[0] as Area);
-    if (cmd === "agent") {
+    if (cmd === "install") {
+      // Before the agent, outside Claude Code's sandbox: in there the agent's home is read-only,
+      // so pnpm can't make its store or fetch the version the target pins. A failed install
+      // still lets the agent run and say so.
+      try {
+        execFileSync("sh", ["-c", area.build.install], {
+          cwd: b as string,
+          stdio: "pipe",
+          timeout: 15 * 60_000,
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        console.log("installed");
+      } catch (e) {
+        const { stdout = "", stderr = "" } = e as { stdout?: Buffer; stderr?: Buffer };
+        console.log(`install failed: ${`${stdout}${stderr}`.slice(-400)}`);
+      }
+    } else if (cmd === "agent") {
       const cwd = b as string;
       const followup =
         job.mode === "followup"

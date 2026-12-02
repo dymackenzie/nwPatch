@@ -10,7 +10,7 @@ Something on the site is objectively broken: overflow, overlap or cutoff at some
 
 ## 1. Reproduce first
 
-1. Install and build: `{{INSTALL}}`, then `{{BUILD}}`. The build lands in `{{OUT}}/`, with the same dev data as staging.
+1. Build: `{{BUILD}}`. The packages are already installed (`{{INSTALL}}` ran before you started), so don't install again: it can't write where it needs to from your shell. The build lands in `{{OUT}}/`.
 2. Screenshot the section at the report's viewport ({{VIEWPORT}}) from the local build: {{BROWSER_NOTE}}
 3. Save it as `{{REPORT_DIR}}/shots/before-{{VIEWPORT}}.png` and look at it. Compare it with the reporter's images: {{IMAGES}}.
 4. Before changing anything, also save `before-<W>x<H>.png` at each verify viewport: {{VIEWPORTS}}.

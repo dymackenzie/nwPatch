@@ -35,4 +35,18 @@ describe("screenshot browsers", () => {
       expect(Object.keys(env ?? {}).filter((k) => secrets.includes(k))).toEqual([]);
     }
   });
+
+  // The watcher shoots PR previews, which run agent-written code, so only the agent's own shell
+  // (already inside Claude Code's sandbox) may turn Chromium's sandbox off.
+  it("keep Chromium's sandbox everywhere but the agent's shell", async () => {
+    const viewport = { width: 1440, height: 900 };
+    launches.length = 0;
+    await measure({ url: "https://x.test", viewport });
+    vi.stubEnv("HOTFIX_AGENT_SHELL", "1");
+    await measure({ url: "https://x.test", viewport });
+    expect(launches.map((o) => (o as { chromiumSandbox?: boolean }).chromiumSandbox)).toEqual([
+      true,
+      false,
+    ]);
+  });
 });

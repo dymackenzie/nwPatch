@@ -74,11 +74,16 @@ export const browserEnv = (env: NodeJS.ProcessEnv = process.env) =>
     ["PATH", "HOME", "TMPDIR", "LANG"].flatMap((k) => (env[k] ? [[k, env[k] as string]] : [])),
   );
 
+// The page is untrusted (a PR preview runs agent-written code), so Chromium keeps its sandbox.
+// Except in the agent's own shell: Claude Code's sandbox there blocks the user namespaces Chromium's
+// needs, and the agent can run that page's code in it anyway.
+export const chromiumSandbox = (env: NodeJS.ProcessEnv = process.env) =>
+  env.HOTFIX_AGENT_SHELL !== "1";
+
 async function open(o: ShotOptions): Promise<{ browser: Browser; page: Page }> {
   const engine = o.browser === "webkit" ? webkit : chromium;
-  // The page is untrusted (a PR preview runs agent-written code), so Chromium keeps its sandbox.
   const browser = await engine.launch({
-    ...(o.browser === "webkit" ? {} : { chromiumSandbox: true }),
+    ...(o.browser === "webkit" ? {} : { chromiumSandbox: chromiumSandbox() }),
     env: browserEnv(),
   });
   // iPhone reports get WebKit with the iPhone profile (touch, DPR, UA) at the report's size.

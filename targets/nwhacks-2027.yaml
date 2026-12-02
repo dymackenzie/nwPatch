@@ -38,12 +38,14 @@ areas:
     deploy_workflow: firebase_deploy.yaml
     build:
       install: pnpm install --frozen-lockfile
-      build: pnpm run build:staging
+      build: pnpm run build:prod   # prod's platform data, like nwhacks.io; staging's has no sponsors
       out: out
       checks: [pnpm run lint, pnpm run test]
       env: FIREBASE_DEV_WEB_CONFIG   # the NEXT_PUBLIC_FIREBASE_* dev values
     max_diff: { files: 8, lines: 200 }
-    egress:                  # for the build and the local After shots, which read Firestore
+    egress:                  # for the build and the local After shots, which read the nwPlus platform API
+      - api.nwplus.io          # prod platform API, and the sponsor logos
+      - api.seminus.io         # staging platform API
       - firestore.googleapis.com
       - firebase.googleapis.com
       - firebaseinstallations.googleapis.com
@@ -53,7 +55,7 @@ areas:
       - fonts.googleapis.com
       - fonts.gstatic.com
     content:
-      cms: "Firestore: FAQ collection, Hackathons/{name}/Sponsors, countdown"
+      cms: "the nwPlus platform admin: FAQs, sponsors and the application deadline"
       code_fallbacks: [src/constants/faq.ts]
       owner: U08QV6CJBGB   # Mackenzie for now
     design:                  # reporters post screenshots, not frames, so the bot looks frames up here

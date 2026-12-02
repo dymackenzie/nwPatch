@@ -42,6 +42,8 @@ export function agentEnv(
   const env: Record<string, string> = {
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
     NEXT_TELEMETRY_DISABLED: "1",
+    // Tells shot.ts it's in the agent's shell, where Chromium can't use its own sandbox.
+    HOTFIX_AGENT_SHELL: "1",
   };
   for (const k of keep) if (base[k]) env[k] = base[k] as string;
   // On a lead's own plan Claude Code talks to Anthropic directly with their token; it never goes
